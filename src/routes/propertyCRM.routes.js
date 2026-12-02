@@ -3,7 +3,6 @@ const auth = require('../middleware/auth');
 const adminOnly = require('../middleware/adminOnly');
 const upload = require('../middleware/uploadMiddleware');
 const imageUpload = require('../middleware/imageUploadMiddleware');
-const { uploadDocs } = require('../middleware/docUploadMiddleware');
 const ctrl = require('../controllers/propertyCRM.controller');
 const importCtrl = require('../controllers/propertyImport.controller');
 
@@ -39,11 +38,6 @@ router.post('/properties/:id/share-link', ctrl.createShareLink);
 // Photos
 router.post('/properties/:id/photos', imageUpload.array('photos', 10), ctrl.uploadPhotos);
 router.delete('/properties/:id/photos', ctrl.deletePhoto);
-
-// Private documents (admin only, max 5 MB each, never on the public share page)
-router.post('/properties/:id/documents', uploadDocs, ctrl.uploadDocuments);
-router.get('/properties/:id/documents/:docId/file', ctrl.downloadDocument);
-router.delete('/properties/:id/documents/:docId', ctrl.deleteDocument);
 
 // Import / Export
 router.get('/import/template', importCtrl.downloadPropertyTemplate);
