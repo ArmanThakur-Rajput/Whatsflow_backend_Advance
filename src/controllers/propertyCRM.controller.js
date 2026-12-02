@@ -1,6 +1,7 @@
 const Property = require('../models/Property.model');
 const PropertyMasterData = require('../models/PropertyMasterData.model');
-const { S3Client, PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const path = require('path');
 const crypto = require('crypto');
 // Optional: strips EXIF/GPS from photos if `sharp` is installed (npm i sharp)
 let sharp = null;
@@ -52,6 +53,29 @@ async function deleteImageFromR2(url) {
     await r2.send(new DeleteObjectCommand({ Bucket: R2_BUCKET, Key: key }));
   } catch (e) {
     console.warn('R2 delete failed:', e.message);
+  }
+}
+
+// ─── Private documents (R2, never exposed via a public URL) ───────────────────
+const MAX_DOC_SIZE = 5 * 1024 * 1024;
+
+async function uploadDocToR2(file) {
+  const ext = (path.extname(file.originalname || '') || '').toLowerCase().slice(0, 10);
+  const key = `property-docs/${crypto.randomUUID()}${ext}`;
+  await r2.send(new PutObjectCommand({
+    Bucket: R2_BUCKET,
+    Key: key,
+    Body: file.buffer,
+    ContentType: file.mimetype || 'application/octet-stream',
+  }));
+  return key;
+}
+
+async function deleteKeyFromR2(key) {
+  try {
+    await r2.send(new DeleteObjectCommand({ Bucket: R2_BUCKET, Key: key }));
+  } catch (e) {
+    console.warn('R2 doc delete failed:', e.message);
   }
 }
 
@@ -226,9 +250,11 @@ exports.createProperty = async (req, res) => {
 
 exports.updateProperty = async (req, res) => {
   try {
+    // documentFiles are managed only via the /documents endpoints
+    const { documentFiles, shareToken, shareTokenExpiry, ...updates } = req.body || {};
     const property = await Property.findByIdAndUpdate(
       req.params.id,
-      { $set: req.body },
+      { $set: updates },
       { new: true, runValidators: true }
     );
     if (!property) return res.status(404).json({ success: false, message: 'Not found' });
@@ -245,6 +271,9 @@ exports.deleteProperty = async (req, res) => {
     // Delete all photos from R2 first
     if (property.photos?.length) {
       await Promise.allSettled(property.photos.map(deleteImageFromR2));
+    }
+    if (property.documentFiles?.length) {
+      await Promise.allSettled(property.documentFiles.map((d) => deleteKeyFromR2(d.key)));
     }
     await property.deleteOne();
     res.json({ success: true });
@@ -328,6 +357,79 @@ exports.deletePhoto = async (req, res) => {
     res.json({ success: true, photos: property.photos });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// POST /api/property-crm/properties/:id/documents   (multipart, field "documents")
+exports.uploadDocuments = async (req, res) => {
+  try {
+    const files = req.files;
+    if (!files || !files.length) {
+      return res.status(400).json({ success: false, message: 'No documents provided' });
+    }
+    if (files.some((f) => f.size > MAX_DOC_SIZE)) {
+      return res.status(413).json({ success: false, message: 'Each document must be 5 MB or smaller' });
+    }
+    const exists = await Property.exists({ _id: req.params.id });
+    if (!exists) return res.status(404).json({ success: false, message: 'Not found' });
+
+    const entries = await Promise.all(files.map(async (f) => ({
+      key: await uploadDocToR2(f),
+      name: Buffer.from(f.originalname || 'document', 'latin1').toString('utf8'), // fix UTF-8 names from multer
+      mimeType: f.mimetype,
+      size: f.size,
+      uploadedAt: new Date(),
+    })));
+
+    // Targeted $push (no full-document validation, same approach as photos)
+    const updated = await Property.findByIdAndUpdate(
+      req.params.id,
+      { $push: { documentFiles: { $each: entries } } },
+      { new: true, projection: { documentFiles: 1 } }
+    );
+    res.json({ success: true, documentFiles: updated.documentFiles });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// DELETE /api/property-crm/properties/:id/documents/:docId
+exports.deleteDocument = async (req, res) => {
+  try {
+    const property = await Property.findById(req.params.id, { documentFiles: 1 });
+    if (!property) return res.status(404).json({ success: false, message: 'Not found' });
+    const doc = property.documentFiles.id(req.params.docId);
+    if (!doc) return res.status(404).json({ success: false, message: 'Document not found' });
+
+    await deleteKeyFromR2(doc.key);
+    const updated = await Property.findByIdAndUpdate(
+      req.params.id,
+      { $pull: { documentFiles: { _id: doc._id } } },
+      { new: true, projection: { documentFiles: 1 } }
+    );
+    res.json({ success: true, documentFiles: updated.documentFiles });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// GET /api/property-crm/properties/:id/documents/:docId/file   (auth required)
+exports.downloadDocument = async (req, res) => {
+  try {
+    const property = await Property.findById(req.params.id, { documentFiles: 1 });
+    if (!property) return res.status(404).json({ success: false, message: 'Not found' });
+    const doc = property.documentFiles.id(req.params.docId);
+    if (!doc) return res.status(404).json({ success: false, message: 'Document not found' });
+
+    const obj = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: doc.key }));
+    const safeName = encodeURIComponent(doc.name || 'document');
+    res.setHeader('Content-Type', doc.mimeType || obj.ContentType || 'application/octet-stream');
+    if (obj.ContentLength) res.setHeader('Content-Length', obj.ContentLength);
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${safeName}`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    obj.Body.pipe(res);
+  } catch (err) {
+    if (!res.headersSent) res.status(500).json({ success: false, message: err.message });
   }
 };
 
@@ -452,6 +554,8 @@ function buildSharePayload(p, isShareLink) {
     amenities: (p.amenities || []).filter(Boolean).map(String),
     photos: (p.photos || []).filter(Boolean),
     documents: (p.documents || []).filter(Boolean).map(String),
+    // NOTE: uploaded documentFiles are intentionally NOT included here — they must
+    // never appear on the public WhatsApp share page.
     notes: '',
     expiring: false,
     agentPhone: AGENT_PHONE,
