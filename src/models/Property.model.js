@@ -38,6 +38,19 @@ const propertySchema = new mongoose.Schema({
   // ── Documents ────────────────────────────────────────────────────
   documents:     [{ type: String, trim: true }], // multi-checkbox list of available docs
 
+  // ── Uploaded document files (PRIVATE) ─────────────────────────────
+  // Actual files (PDF / image / doc ...) uploaded by admin. Max 5 MB each.
+  // SECURITY: these are NEVER included in the public share page payload
+  // (buildSharePayload is a whitelist). Files are streamed only through the
+  // authenticated /documents/:docId/file route, never via a public URL.
+  documentFiles: [{
+    key:        { type: String, required: true },   // R2 object key
+    name:       { type: String, trim: true },       // original file name
+    mimeType:   { type: String },
+    size:       { type: Number },                   // bytes
+    uploadedAt: { type: Date, default: Date.now },
+  }],
+
   // ── Optional Fields ───────────────────────────────────────────────
   intent:        { type: String, enum: ['rent', 'buy'], default: 'buy' },
   flatConfig:    { type: String, trim: true },
