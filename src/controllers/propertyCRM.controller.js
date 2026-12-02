@@ -440,12 +440,18 @@ exports.createShareLink = async (req, res) => {
     const property = await Property.findById(req.params.id);
     if (!property) return res.status(404).json({ success: false, message: 'Property not found' });
     if (!property.shareToken) {
-      property.shareToken = crypto.randomBytes(20).toString('hex');
+      // Short token (11 chars) so the WhatsApp link looks clean; retry on the
+      // (extremely unlikely) chance it already exists.
+      let token;
+      do {
+        token = crypto.randomBytes(8).toString('base64url');
+      } while (await Property.exists({ shareToken: token }));
+      property.shareToken = token;
     }
     property.shareTokenExpiry = undefined; // no expiry
     await property.save();
     const BASE = (process.env.BACKEND_URL || process.env.APP_URL || '').replace(/\/$/, '');
-    const url = `${BASE}/api/property-crm/share/${property.shareToken}`;
+    const url = `${BASE}/p/${property.shareToken}`;
     res.json({ success: true, url, expiresAt: null });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
