@@ -9,6 +9,7 @@ const { errorHandler, notFound } = require('./middleware/errorHandler');
 const { startScheduler } = require('./utils/scheduler');
 const { startVisitorDateNotifier, scheduleDayOfNotifications } = require('./utils/visitorDateNotifier');
 const { startPropertyRequestNotifier } = require('./utils/propertyRequestNotifier');
+const { startVisitReminderCron } = require('./ai/visitReminderCron');
 
 validateEnv(); // fail fast before anything else boots
 
@@ -23,6 +24,7 @@ connectDB();
 startScheduler();
 startVisitorDateNotifier();
 startPropertyRequestNotifier();
+startVisitReminderCron();   // site-visitor "will you go?" prompts: T-2h, every 20 min
 
 // --- Security headers ---
 app.use(helmet());
@@ -55,7 +57,8 @@ app.use(
 );
 
 // --- Body parsing with size caps ---
-app.use(express.json({ limit: '100kb' }));
+// rawBody is kept so the Meta webhook can verify X-Hub-Signature-256
+app.use(express.json({ limit: '100kb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 
 // ── TEMP TEST ROUTE — testing ke baad hata dena ──────────────────────────────
@@ -72,6 +75,10 @@ app.get('/test-visitor', async (req, res) => {
 app.use('/api/auth', require('./routes/auth.routes'));
 app.use('/api/leads', require('./routes/lead.routes'));
 app.use('/api/leads/import', require('./routes/import.routes'));
+app.use('/api/admin/meta', require('./routes/meta.routes'));
+app.use('/api/admin/wa-templates', require('./routes/waTemplate.routes'));
+app.use('/api/wa', require('./routes/waChat.routes'));
+app.use('/api/webhooks/meta', require('./routes/metaWebhook.routes'));
 app.use('/api/admin', require('./routes/admin.routes'));
 app.use('/api/visitors', require('./routes/visitor.routes'));
 app.use('/api/notifications', require('./routes/notification.routes'));

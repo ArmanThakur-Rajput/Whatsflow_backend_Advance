@@ -9,7 +9,7 @@ const timelineSchema = new mongoose.Schema({
   type: {
     type: String,
     enum: ['created', 'status_changed', 'note_added',
-      'followup_added', 'assigned', 'appointment_set', 'visit_update'],
+      'followup_added', 'assigned', 'appointment_set', 'visit_update', 'ai_update'],
   },
   description: String,
 }, { timestamps: true });
@@ -73,6 +73,14 @@ const leadSchema = new mongoose.Schema({
   // the CURRENT visit slot. Reset to false on schedule / reschedule.
   visitPromptSent: { type: Boolean, default: false },
 
+  // Site visitor (User with employeeType 'site_visitor') responsible for the
+  // current visit. Set by admin from the Visitors screen.
+  visitAssignedTo: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  // Snapshot saved at assignment time — the site visitor's contact is always stored with the visit.
+  visitAssignedName:  { type: String, default: '' },
+  visitAssignedPhone: { type: String, default: '' },
+  visitAssignedAt:    { type: Date, default: null },
+
   // Final outcome of the current visit (cleared whenever a new visit is
   // scheduled). completed -> details, cancelled -> cancelReason.
   visitOutcome: {
@@ -109,6 +117,54 @@ const leadSchema = new mongoose.Schema({
     type: Map,
     of: mongoose.Schema.Types.Mixed,
     default: () => new Map(),
+  },
+
+  // ── WhatsApp + AI state ──────────────────────────────────────────────
+  // aiMode 'qualifying' = AI is chatting with the lead to fill custom fields.
+  // 'off' = AI never replies (humans handle the chat).
+  wa: {
+    firstInboundAt: { type: Date, default: null },
+    lastInboundAt:  { type: Date, default: null },   // drives the 24h free-reply window
+    aiMode:         { type: String, enum: ['off', 'qualifying'], default: 'off' },
+    aiReplies:      { type: Number, default: 0 },
+    qualifyDone:    { type: Boolean, default: false },
+    lastAiVisitMsgAt: { type: Date, default: null }, // last visit-related AI message sent to the lead
+    convo: {                                          // last ~20 turns, used as AI context
+      type: [{ _id: false, role: { type: String, enum: ['lead', 'ai'] }, text: String, at: { type: Date, default: Date.now } }],
+      default: [],
+    },
+    processedIds: { type: [String], default: [] },   // Meta retries -> de-dupe by message id
+    // inbox summary (full history lives in WaMessage)
+    unread:        { type: Number, default: 0 },
+    lastMsgAt:     { type: Date, default: null },
+    lastMsgText:   { type: String, default: '' },
+    lastMsgDir:    { type: String, default: '' },
+    lastNotifiedAt: { type: Date, default: null },  // throttles "new WhatsApp message" pushes
+  },
+
+  // The "slot" the lead was last messaged about: date|time|siteVisitorId.
+  // A different slot (reschedule / new visitor) = a fresh message.
+  visitLeadMsgKey: { type: String, default: '' },
+  // set once the lead has been told the visit is off (never apologise twice for the same slot)
+  visitCancelMsgKey: { type: String, default: '' },
+  // when the current slot was booked; the first "will you go?" prompt waits ~30 min after it
+  visitScheduledAt: { type: Date, default: null },
+
+  // Site-visitor confirmation flow for the CURRENT slot (see visitConf.slotKey).
+  visitConf: {
+    slotKey:      { type: String, default: '' },
+    state:        { type: String, enum: ['idle', 'asking', 'awaiting_reason', 'sv_confirmed', 'confirmed', 'declined'], default: 'idle' },   // sv_confirmed = site visitor said yes, waiting for the LEAD
+    promptCount:  { type: Number, default: 0 },
+    lastPromptAt: { type: Date, default: null },
+    escalatedAt:  { type: Date, default: null },
+    // lead side (the client who will visit)
+    leadPromptCount:  { type: Number, default: 0 },
+    lastLeadPromptAt: { type: Date, default: null },
+    leadEscalatedAt:  { type: Date, default: null },
+    leadAnsweredAt:   { type: Date, default: null },
+    answeredAt:   { type: Date, default: null },
+    answerVia:    { type: String, default: '' },      // 'app' | 'whatsapp'
+    reason:       { type: String, default: '' },
   },
 
   status: {
@@ -152,6 +208,9 @@ leadSchema.index({ tenantId: 1, assignedTo: 1, statusUpdatedAt: -1 });
 leadSchema.index({ tenantId: 1, createdAt: -1 });
 // Visitors screen / cron: leads of a tenant that have a visit date
 leadSchema.index({ tenantId: 1, visitorDate: 1, visitStatus: 1 });
+leadSchema.index({ tenantId: 1, visitAssignedTo: 1, visitorDate: 1 });
+leadSchema.index({ visitorDate: 1, visitStatus: 1, visitAssignedTo: 1 });
+leadSchema.index({ tenantId: 1, 'wa.lastMsgAt': -1 });
 
 // ─── Auto-assign hook ────────────────────────────────────────────────────────
 // Runs AFTER a brand-new lead is saved (isNew = true).

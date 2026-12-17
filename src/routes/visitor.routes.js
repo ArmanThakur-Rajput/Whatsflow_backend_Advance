@@ -6,6 +6,10 @@ const ctrl = require('../controllers/visit.controller');
 router.use(auth);
 
 router.get('/', ctrl.listVisitors);
+// must be declared BEFORE '/:id'
+router.get('/confirmations/pending', ctrl.listPendingConfirmations);
+router.get('/:id', ctrl.getVisitDetail);
 router.patch('/:id/outcome', ctrl.setVisitOutcome);
+router.post('/:id/confirm', ctrl.answerConfirmation);
 
 module.exports = router;

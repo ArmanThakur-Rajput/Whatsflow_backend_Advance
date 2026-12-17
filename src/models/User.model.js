@@ -7,7 +7,14 @@ const userSchema = new mongoose.Schema({
     password: { type: String, required: true },
     role: { type: String, enum: ['superadmin', 'admin', 'employee'], default: 'employee' },
     phone: { type: String },
+    // Only meaningful when role === 'employee'.
+    //   telecaller   -> works leads (existing employee flow, gets auto-assigned leads)
+    //   site_visitor -> goes to site visits assigned by admin; never auto-assigned leads
+    // Old documents have no value -> treated as 'telecaller'.
+    employeeType: { type: String, enum: ['telecaller', 'site_visitor'], default: 'telecaller' },
     isActive: { type: Boolean, default: true },
+    // Last time this user messaged the business WhatsApp number (24h free-reply window).
+    waLastInboundAt: { type: Date, default: null },
     pushTokens: { type: [String], default: [] },
 
     // Lead card settings — per-user field visibility & order

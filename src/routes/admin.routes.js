@@ -34,5 +34,6 @@ router.patch('/appointments/:id/status', ctrl.setAppointmentStatus);
 // ✅ Visitor routes
 router.get('/visitors', ctrl.getUpcomingVisitors);
 router.patch('/visitors/:id/remove', ctrl.removeFromVisitors);
+router.patch('/visitors/:id/assign', ctrl.assignSiteVisitor);
 
 module.exports = router;
