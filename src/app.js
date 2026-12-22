@@ -55,7 +55,7 @@ app.use(
 );
 
 // --- Body parsing with size caps ---
-app.use(express.json({ limit: '100kb' }));
+app.use(express.json({ limit: '100kb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 
 // ── TEMP TEST ROUTE — testing ke baad hata dena ──────────────────────────────
@@ -84,6 +84,7 @@ app.use('/api/property-crm', require('./routes/propertyCRM.routes'));
 app.get('/p/:token', require('./controllers/propertyCRM.controller').getGalleryPage);
 app.use('/api/property-requests', require('./routes/propertyRequests.routes'));
 app.use('/api/riva', require('./routes/riva.routes'));
+app.use('/api/whatsapp', require('./routes/whatsapp.routes'));
 
 
 app.get('/', (req, res) => {
