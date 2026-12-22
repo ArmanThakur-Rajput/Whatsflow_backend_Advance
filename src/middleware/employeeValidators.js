@@ -18,8 +18,6 @@ module.exports = {
       .isLength({ max: 20 }).withMessage('Phone is too long'),
     body('password').optional({ checkFalsy: true }).isString()
       .isLength({ min: 6 }).withMessage('Password must be at least 6 characters'),
-    body('employeeType').optional().isIn(['telecaller', 'site_visitor'])
-      .withMessage('employeeType must be telecaller or site_visitor'),
   ],
 
   // PATCH /admin/employees/:id

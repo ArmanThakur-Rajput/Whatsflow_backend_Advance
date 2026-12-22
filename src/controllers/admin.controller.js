@@ -335,10 +335,6 @@ exports.getEmployeeById = asyncHandler(async (req, res) => {
 exports.addEmployee = asyncHandler(async (req, res) => {
   const { tenantId } = req.user;
   const { name, email, phone, password } = req.body;
-  const employeeType = req.body.employeeType === 'site_visitor' ? 'site_visitor' : 'telecaller';
-  if (employeeType === 'site_visitor' && !String(phone || '').trim()) {
-    return res.status(400).json({ message: 'Phone number is required for a Site Visitor' });
-  }
   // FIX A: scope to tenantId — same email in a different org is fine
   const exists = await User.findOne({ email, tenantId });
   if (exists) {
@@ -352,12 +348,11 @@ exports.addEmployee = asyncHandler(async (req, res) => {
     name, email, phone,
     password: password || 'employee123',
     role: 'employee',
-    employeeType,
     isActive: true,
   });
   res.json({
     message: 'Employee added successfully',
-    employee: { _id: employee._id, name: employee.name, email: employee.email, employeeType: employee.employeeType }
+    employee: { _id: employee._id, name: employee.name, email: employee.email }
   });
 });
 
@@ -369,18 +364,6 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
     { name, email, phone }
   );
   if (!result) return res.status(404).json({ message: 'Employee not found' });
-  if (result.employeeType === 'site_visitor') {
-    if (!String(phone || '').trim()) {
-      // roll back: a site visitor must always have a number
-      await User.updateOne({ _id: result._id }, { phone: result.phone });
-      return res.status(400).json({ message: 'Phone number is required for a Site Visitor' });
-    }
-    // keep the snapshot on already-assigned, not-yet-finished visits up to date
-    await Lead.updateMany(
-      { tenantId: req.user.tenantId, visitAssignedTo: result._id, visitStatus: 'upcoming' },
-      { visitAssignedName: name || result.name, visitAssignedPhone: String(phone).trim() }
-    );
-  }
   res.json({ message: 'Employee updated successfully' });
 });
 
@@ -578,15 +561,12 @@ exports.assignLead = asyncHandler(async (req, res) => {
   const lead = await Lead.findOne({ _id: req.params.id, tenantId });
   if (!lead) return res.status(404).json({ message: 'Lead not found' });
 
-  const employee = await User.findOne({ _id: employeeId, tenantId }).select('_id name role isActive employeeType');
+  const employee = await User.findOne({ _id: employeeId, tenantId }).select('_id name role isActive');
   if (!employee) {
     return res.status(404).json({ message: 'Employee not found' });
   }
   if (employee.role !== 'employee') {
     return res.status(400).json({ message: 'Leads can only be assigned to employees' });
-  }
-  if (employee.employeeType === 'site_visitor') {
-    return res.status(400).json({ message: 'Leads can only be assigned to telecallers, not site visitors' });
   }
   if (!employee.isActive) {
     return res.status(400).json({ message: 'Cannot assign to an inactive employee' });
@@ -700,7 +680,6 @@ exports.getUpcomingVisitors = asyncHandler(async (req, res) => {
     visitStatus: { $nin: ['completed', 'cancelled'] },
   })
     .populate('assignedTo', 'name email')
-    .populate('visitAssignedTo', 'name phone')
     .sort({ visitorDate: 1 })
     .lean();
 
@@ -746,10 +725,6 @@ exports.removeFromVisitors = asyncHandler(async (req, res) => {
 
   lead.visitorDate = '';
   lead.visitorTime = '';
-  lead.visitAssignedTo = null;
-  lead.visitAssignedName = '';
-  lead.visitAssignedPhone = '';
-  lead.visitAssignedAt = null;
   lead.visitStatus = 'upcoming';
   lead.visitPromptSent = false;
   lead.visitOutcome = undefined;
@@ -760,24 +735,4 @@ exports.removeFromVisitors = asyncHandler(async (req, res) => {
   await lead.save();
 
   res.json({ message: 'Removed from visitors', leadId: lead._id });
-});
-
-// ── PATCH /admin/visitors/:id/assign ─────────────────────────────────────────
-// body: { siteVisitorId: string | null }   (null/'' = unassign)
-exports.assignSiteVisitor = asyncHandler(async (req, res) => {
-  const { applySiteVisitor, notifySiteVisitor } = require('../utils/siteVisitor');
-  const lead = await Lead.findOne({ _id: req.params.id, tenantId: req.user.tenantId, isDeleted: false });
-  if (!lead) return res.status(404).json({ message: 'Lead not found' });
-  if (!lead.visitorDate) return res.status(400).json({ message: 'This lead has no visit scheduled' });
-
-  const r = await applySiteVisitor(lead, req.body.siteVisitorId, req.user);
-  if (!r.ok) return res.status(r.status).json({ message: r.message });
-  await lead.save();
-  await notifySiteVisitor(r.sv, lead);
-
-  res.json({
-    message: r.sv ? 'Site visitor assigned' : 'Site visitor unassigned',
-    leadId: lead._id,
-    visitAssignedTo: r.sv ? { _id: r.sv._id, name: lead.visitAssignedName, phone: lead.visitAssignedPhone } : null,
-  });
 });

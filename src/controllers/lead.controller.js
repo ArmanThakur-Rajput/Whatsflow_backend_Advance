@@ -14,10 +14,6 @@ const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
 
-// Site visitors (employee + employeeType 'site_visitor') can SEE every lead of the tenant (read-only),
-// and can only schedule a site visit — which always gets assigned to themselves.
-const isSiteVisitor = (u) => u.role === 'employee' && u.employeeType === 'site_visitor';
-
 async function findPhoneDuplicate(tenantId, primary, secondary, excludeLeadId = null) {
   const numbersToCheck = [primary];
   if (secondary) numbersToCheck.push(secondary);
@@ -73,8 +69,7 @@ exports.getMyLeads = asyncHandler(async (req, res) => {
   const { search, status, dateFrom, dateTo, page = 1, limit = 50 } = req.query;
 
   const filter = { tenantId, isDeleted: { $ne: true } };
-  const svViewer = isSiteVisitor(req.user);
-  if (role === 'employee' && !svViewer) filter.assignedTo = _id;   // telecaller: own leads. Site visitor: all.
+  if (role === 'employee') filter.assignedTo = _id;
   if (status) filter.status = status;
 
   // Date range filter (used by admin for "today's leads", or any explicit
@@ -88,7 +83,7 @@ exports.getMyLeads = asyncHandler(async (req, res) => {
     filter.createdAt = {};
     if (dateFrom) filter.createdAt.$gte = startOfDay(new Date(`${dateFrom}T12:00:00Z`));
     if (dateTo) filter.createdAt.$lte = endOfDay(new Date(`${dateTo}T12:00:00Z`));
-  } else if (role === 'employee' && !svViewer) {
+  } else if (role === 'employee') {
     const todayStart = startOfDay();
     const todayEnd = endOfDay();
 
@@ -165,11 +160,9 @@ exports.getLeadById = asyncHandler(async (req, res) => {
     .populate('notes.createdBy', 'name');
 
   if (!lead) return res.status(404).json({ message: 'Lead not found' });
-  if (isSiteVisitor(req.user) && lead.isDeleted) return res.status(404).json({ message: 'Lead not found' });
 
   if (
     req.user.role === 'employee' &&
-    !isSiteVisitor(req.user) &&
     lead.assignedTo?._id.toString() !== req.user._id.toString()
   ) {
     return res.status(403).json({ message: 'Access denied' });
@@ -494,12 +487,9 @@ exports.createLead = asyncHandler(async (req, res) => {
       }
       // Scoped to this tenant so an admin can never assign a lead to
       // another business's employee, even by guessing/reusing an ID.
-      const emp = await User.findOne({ _id: assignedTo, tenantId }).select('_id role isActive employeeType');
+      const emp = await User.findOne({ _id: assignedTo, tenantId }).select('_id role isActive');
       if (!emp) {
         return res.status(400).json({ message: 'Assigned employee not found' });
-      }
-      if (emp.employeeType === 'site_visitor') {
-        return res.status(400).json({ message: 'Leads cannot be assigned to a site visitor' });
       }
       if (emp.role !== 'employee') {
         return res.status(400).json({ message: 'assignedTo must be an employee, not admin' });
@@ -774,33 +764,13 @@ exports.getLeadAppointment = asyncHandler(async (req, res) => {
 // Sets or updates the visitor date (and optional time) for a lead.
 // Both employee (assigned to this lead) and admin can call this.
 exports.updateVisitorDate = asyncHandler(async (req, res) => {
-  const { visitorDate, visitorTime, siteVisitorId } = req.body;
+  const { visitorDate, visitorTime } = req.body;
   if (!visitorDate) {
     return res.status(400).json({ message: 'visitorDate is required' });
   }
 
-  const svSelf = isSiteVisitor(req.user);
-  const visitStatusUtil = require('../utils/visitStatus');
-  const siteVisitorUtil = require('../utils/siteVisitor');
-
-  let lead;
-  if (svSelf) {
-    // A site visitor may schedule a visit for ANY lead of the tenant (not just assigned ones).
-    if (!isValidId(req.params.id)) return res.status(404).json({ message: 'Lead not found' });
-    lead = await Lead.findOne({ _id: req.params.id, tenantId: req.user.tenantId, isDeleted: { $ne: true } });
-    if (!lead) return res.status(404).json({ message: 'Lead not found' });
-
-    // Never steal / overwrite a visit that another site visitor already owns.
-    const hasLiveVisit = !!lead.visitorDate && (lead.visitStatus || 'upcoming') === 'upcoming';
-    if (hasLiveVisit && lead.visitAssignedTo && String(lead.visitAssignedTo) !== String(req.user._id)) {
-      return res.status(409).json({
-        message: `A site visit is already scheduled with ${lead.visitAssignedName || 'another site visitor'}.`,
-      });
-    }
-  } else {
-    lead = await getOwnedLead(req, res);
-    if (!lead) return;
-  }
+  const lead = await getOwnedLead(req, res);
+  if (!lead) return;
 
   const MONTHS_MAP = {
     'Jan':'Jan','Feb':'Feb','Mar':'Mar','Apr':'Apr','May':'May','Jun':'Jun',
@@ -813,40 +783,18 @@ exports.updateVisitorDate = asyncHandler(async (req, res) => {
   );
   // Android Sept fix: "13 Sept 2026" → "13 Sep 2026"
   cleanDate = cleanDate.replace('Sept', 'Sep');
-
-  // Site visitors: strict validation — the reminder + AI flow depends on a real future date AND time.
-  if (svSelf) {
-    if (!visitStatusUtil.parseDateParts(cleanDate)) {
-      return res.status(400).json({ message: 'visitorDate must look like "21 Aug 2026"' });
-    }
-    if (!visitStatusUtil.parseTimeParts(String(visitorTime || '').trim())) {
-      return res.status(400).json({ message: 'Visit time is required, like "10:30 AM"' });
-    }
-    const at = visitStatusUtil.visitAtUTC(cleanDate, String(visitorTime).trim());
-    if (!at || at.getTime() <= Date.now()) {
-      return res.status(400).json({ message: 'Visit date & time must be in the future' });
-    }
-  }
-
   const hadVisit = !!lead.visitorDate;
   const prevDate = lead.visitorDate || '';
   const prevTime = lead.visitorTime || '';
-  const prevStatus = lead.visitStatus || 'upcoming';
   lead.visitorDate = cleanDate;
   // visitorTime optional hai — null bhejne par clear ho jata hai
-  lead.visitorTime = visitorTime ? String(visitorTime).trim() : '';
+  lead.visitorTime = visitorTime || '';
 
   // A (re)scheduled visit always starts fresh as 'upcoming' and will get a
   // new "did it happen?" prompt after its time passes.
   lead.visitStatus = 'upcoming';
   lead.visitPromptSent = false;
   lead.visitOutcome = undefined;
-  lead.visitScheduledAt = new Date();
-  // Previous visit was closed (completed / cancelled / declined) -> brand-new visit: reset AI flow state
-  if (hadVisit && prevStatus !== 'upcoming') {
-    lead.visitConf = undefined;
-    lead.visitLeadMsgKey = '';
-  }
   lead.visitHistory.push({
     action: hadVisit ? 'rescheduled' : 'scheduled',
     date: cleanDate,
@@ -857,78 +805,16 @@ exports.updateVisitorDate = asyncHandler(async (req, res) => {
     byName: req.user.name || '',
   });
 
-  const timeLabel = lead.visitorTime ? ` at ${lead.visitorTime}` : '';
+  const timeLabel = visitorTime ? ` at ${visitorTime}` : '';
   lead.timeline.push({
     type: 'status_changed',
-    description: `Visitor date set to ${cleanDate}${timeLabel} by ${req.user.name}`,
+    description: `Visitor date set to ${visitorDate}${timeLabel} by ${req.user.name}`,
   });
 
-  // Assign a site visitor in the same call.
-  //  - site visitor scheduling  -> ALWAYS himself (body.siteVisitorId is ignored on purpose)
-  //  - admin / telecaller       -> optional, whoever they picked
-  let assignedSv = null;
-  const targetSvId = svSelf ? req.user._id : siteVisitorId;
-  if (targetSvId) {
-    const r = await siteVisitorUtil.applySiteVisitor(lead, targetSvId, req.user);
-    if (!r.ok) return res.status(r.status).json({ message: r.message });
-    assignedSv = r.sv;
-  }
-
   await lead.save();
-  if (assignedSv && !svSelf) await siteVisitorUtil.notifySiteVisitor(assignedSv, lead);
-  if (hadVisit && (prevDate !== lead.visitorDate || prevTime !== lead.visitorTime)) {
-    await siteVisitorUtil.notifyVisitChange(lead, 'rescheduled', req.user,
-      `${lead.visitorDate}${lead.visitorTime ? ' ' + lead.visitorTime : ''}`);
-  } else if (svSelf) {
-    // Tell the telecaller + admins that a site visitor booked a visit on this lead
-    await siteVisitorUtil.notifyVisitScheduledBySiteVisitor(lead, req.user);
-  }
-
-  // AI: message the lead (Hindi) once the visit has a site visitor. Fire-and-forget.
-  require('../ai/visitFlow').onVisitScheduled(lead._id).catch(() => {});
-
   res.json({
     message: 'Visitor date updated',
     visitorDate: lead.visitorDate,
     visitorTime: lead.visitorTime,
-    visitAssignedTo: lead.visitAssignedTo,
-    visitAssignedName: lead.visitAssignedName,
-    visitAssignedPhone: lead.visitAssignedPhone,
-  });
-});
-
-// GET /leads/site-visitors/list — active site visitors of this tenant (admin + telecallers)
-exports.listSiteVisitors = asyncHandler(async (req, res) => {
-  if (req.user.role === 'employee' && req.user.employeeType === 'site_visitor') {
-    return res.status(403).json({ message: 'Access denied' });
-  }
-  const list = await User.find({
-    tenantId: req.user.tenantId, role: 'employee', employeeType: 'site_visitor', isActive: true,
-  }).select('_id name phone').sort({ name: 1 }).lean();
-  res.json({ siteVisitors: list });
-});
-
-// PATCH /leads/:id/site-visitor   body: { siteVisitorId: string | null }
-exports.setSiteVisitor = asyncHandler(async (req, res) => {
-  if (req.user.role === 'employee' && req.user.employeeType === 'site_visitor') {
-    return res.status(403).json({ message: 'Access denied' });
-  }
-  const lead = await getOwnedLead(req, res);
-  if (!lead) return;
-  if (!lead.visitorDate) {
-    return res.status(400).json({ message: 'Set a visitor date first' });
-  }
-  const { applySiteVisitor, notifySiteVisitor } = require('../utils/siteVisitor');
-  const r = await applySiteVisitor(lead, req.body.siteVisitorId, req.user);
-  if (!r.ok) return res.status(r.status).json({ message: r.message });
-  if (r.sv) lead.visitScheduledAt = new Date();
-  await lead.save();
-  await notifySiteVisitor(r.sv, lead);
-  if (r.sv) require('../ai/visitFlow').onVisitScheduled(lead._id).catch(() => {});
-  res.json({
-    message: r.sv ? 'Site visitor assigned' : 'Site visitor unassigned',
-    visitAssignedTo: lead.visitAssignedTo,
-    visitAssignedName: lead.visitAssignedName,
-    visitAssignedPhone: lead.visitAssignedPhone,
   });
 });

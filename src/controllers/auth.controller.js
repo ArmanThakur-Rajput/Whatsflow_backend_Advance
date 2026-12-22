@@ -40,7 +40,6 @@ exports.login = asyncHandler(async (req, res) => {
       email: user.email,
       role: user.role,
       phone: user.phone,
-      employeeType: user.employeeType || 'telecaller',
       tenantId: user.tenantId, // FIX #3: included so client can scope local state
     },
   });

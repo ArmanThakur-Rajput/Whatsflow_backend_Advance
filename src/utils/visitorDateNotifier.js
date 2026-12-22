@@ -198,8 +198,6 @@ async function sendPreVisitReminders() {
     visitorTime: { $nin: ['', null] },
     isDeleted: false,
     visitReminderSent: { $ne: true },
-    // visits run by the AI confirmation flow already get their own prompts + a "confirmed" notification
-    'visitConf.state': { $nin: ['asking', 'awaiting_reason', 'sv_confirmed', 'confirmed'] },
     ...ACTIVE_VISIT,
   }).select('_id name phone tenantId assignedTo visitorDate visitorTime').lean();
 

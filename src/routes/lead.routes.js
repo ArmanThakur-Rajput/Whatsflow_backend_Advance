@@ -23,9 +23,6 @@ router.get('/employee-booked',      ctrl.getEmployeeBookedLeads);
 // Appointment — employee can book for their own lead
 router.post('/appointments', appointmentCtrl.createAppointment);
 
-// Site visitors (assign from lead details)
-router.get('/site-visitors/list', ctrl.listSiteVisitors);
-
 // Employee archive (all leads ever assigned — including deleted)
 router.get('/employee-archive',     ctrl.getEmployeeArchive);
 
@@ -47,7 +44,6 @@ router.patch ('/:id/restore',      v.idRule, validate, ctrl.restoreLead);
 
 // Visitor date
 router.patch ('/:id/visitor-date', v.idRule, validate, ctrl.updateVisitorDate);
-router.patch ('/:id/site-visitor', v.idRule, validate, ctrl.setSiteVisitor);
 
 // Appointment for a lead
 router.get   ('/:id/appointment',  v.idRule, validate, ctrl.getLeadAppointment);

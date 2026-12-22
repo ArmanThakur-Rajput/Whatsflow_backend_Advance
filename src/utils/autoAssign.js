@@ -18,7 +18,7 @@ const RoundRobinState = require('../models/RoundRobinState.model');
  */
 async function getNextEmployee(tenantId) {
   const employees = await User.find(
-    { tenantId, role: 'employee', isActive: true, employeeType: { $ne: 'site_visitor' } },
+    { tenantId, role: 'employee', isActive: true },
     '_id'
   ).sort({ createdAt: 1 }); // stable order — oldest first
 
