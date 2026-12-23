@@ -11,6 +11,11 @@ exports.Contact = make('WaContact', { tenantId: tenant, phone: String, waId: Str
   leadId: { type: Schema.Types.ObjectId, ref: 'Lead' }, lastInboundAt: Date, lastPushAt: Date,
   optedOut: { type: Boolean, default: false } }, [{ tenantId: 1, phone: 1 }, { unique: true }]);
 exports.Message = make('WaMessage', { tenantId: tenant, phone: String, wamid: String, direction: String, text: String,
+  // chat media: text | image | video | audio | document | sticker | location | contacts | unsupported
+  type: { type: String, default: 'text' }, caption: String,
+  media: { key: String, mimeType: String, filename: String, size: Number },   // key = private R2 object key
+  location: { latitude: Number, longitude: Number, name: String, address: String },
+  contacts: [{ _id: false, name: String, phones: [String] }],
   status: String, broadcastId: { type: Schema.Types.ObjectId, ref: 'WaBroadcast' } },
   [{ wamid: 1 }, { unique: true, sparse: true }], [{ tenantId: 1, phone: 1, createdAt: -1 }]);
 exports.Event = make('WaEvent', { tenantId: tenant, result: String, phone: String },

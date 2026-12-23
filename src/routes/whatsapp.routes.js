@@ -9,7 +9,41 @@ const Lead = require('../models/Lead.model');
 const User = require('../models/User.model');
 const multer = require('multer');
 const { Config, Contact, Message, Event, Broadcast } = require('../models/WhatsApp.model');
+const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 16 * 1024 * 1024 } });
+// chat attachments: WhatsApp allows up to 100 MB for documents; per-type limits are checked in sendChatMedia
+const uploadChat = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024, files: 1 } });
+
+// ---- private chat media in R2 (served only through our signed /media/:id link) ----
+const r2 = new S3Client({ region: 'auto', endpoint: process.env.R2_ENDPOINT,
+  credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY } });
+const R2_BUCKET = process.env.R2_BUCKET || 'whatsflow-properties';
+const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'video/mp4': '.mp4', 'video/3gpp': '.3gp',
+  'audio/ogg': '.ogg', 'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/aac': '.aac', 'audio/amr': '.amr', 'application/pdf': '.pdf' };
+async function putMedia(tenantId, buffer, mimeType, filename) {
+  const ext = (require('path').extname(filename || '') || EXT[mimeType] || '').toLowerCase().slice(0, 10);
+  const key = `wa-media/${tenantId}/${crypto.randomUUID()}${ext}`;
+  await r2.send(new PutObjectCommand({ Bucket: R2_BUCKET, Key: key, Body: buffer, ContentType: mimeType || 'application/octet-stream' }));
+  return key;
+}
+// Link the app opens without headers. exp is rounded to 6h steps so the URL stays stable between chat refreshes (image cache).
+const STEP = 6 * 60 * 60 * 1000;
+const mediaSig = (id, exp) => crypto.createHmac('sha256', process.env.JWT_SECRET).update(`wa-media.${id}.${exp}`).digest('hex');
+const mediaLink = (id) => {
+  const exp = (Math.floor(Date.now() / STEP) + 2) * STEP;
+  const base = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
+  return `${base}/api/whatsapp/media/${id}?exp=${exp}&sig=${mediaSig(id, exp)}`;
+};
+const shape = (m) => {
+  const o = m.toObject ? m.toObject() : m;
+  const out = { _id: o._id, direction: o.direction, text: o.text || '', type: o.type || 'text', status: o.status,
+    createdAt: o.createdAt, caption: o.caption || '' };
+  if (o.media?.key) out.media = { url: mediaLink(o._id), mimeType: o.media.mimeType, filename: o.media.filename, size: o.media.size };
+  if (o.location?.latitude != null) out.location = o.location;
+  if (o.contacts?.length) out.contacts = o.contacts;
+  return out;
+};
+const LABEL = { image: 'Photo', video: 'Video', audio: 'Voice message', document: 'Document', sticker: 'Sticker', location: 'Location', contacts: 'Contact' };
 
 const DAY = 24 * 60 * 60 * 1000;
 const key = () => {
@@ -38,6 +72,11 @@ const graph = async (path, token, body, method) => {
   const json = await r.json();
   if (!r.ok) throw Object.assign(new Error(json.error?.message || 'Meta request failed'), { meta: true });
   return json;
+};
+// send any Cloud API message body and store it
+const sendRaw = async (cfg, phone, waId, body, doc) => {
+  const r = await graph(`${cfg.phoneNumberId}/messages`, open(cfg.token), { messaging_product: 'whatsapp', to: waId, ...body });
+  return Message.create({ tenantId: cfg.tenantId, phone, wamid: r.messages?.[0]?.id, direction: 'out', status: 'sent', ...doc });
 };
 const send = async (cfg, phone, waId, text) => {
   const r = await graph(`${cfg.phoneNumberId}/messages`, open(cfg.token),
@@ -69,14 +108,49 @@ async function notify(tenantId, lead, text) {
     push(t, `WhatsApp: ${lead.name}`, text.slice(0, 100), { type: 'whatsapp', leadId: lead._id })));
 }
 
+// Meta only sends a media id; the file link dies in ~5 minutes, so download and keep our own copy right away.
+async function downloadMeta(cfg, mediaId) {
+  const token = open(cfg.token);
+  const meta = await graph(mediaId, token);
+  if (meta.file_size && meta.file_size > 100 * 1024 * 1024) throw new Error('media too large');
+  const r = await fetch(meta.url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60000) });
+  if (!r.ok) throw new Error(`media download ${r.status}`);
+  return { buffer: Buffer.from(await r.arrayBuffer()), mimeType: meta.mime_type || r.headers.get('content-type') };
+}
+// WhatsApp webhook message -> fields of our WaMessage
+async function inboundDoc(cfg, m) {
+  const t = m.type;
+  if (t === 'text') return { type: 'text', text: m.text?.body || '' };
+  if (t === 'button') return { type: 'text', text: m.button?.text || '' };
+  if (t === 'interactive') return { type: 'text', text: m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || '' };
+  if (['image', 'video', 'audio', 'document', 'sticker'].includes(t)) {
+    const x = m[t] || {};
+    const doc = { type: t, caption: x.caption || '', text: x.caption || '',
+      media: { mimeType: x.mime_type, filename: x.filename || '' } };
+    try {
+      const f = await downloadMeta(cfg, x.id);
+      doc.media = { key: await putMedia(cfg.tenantId, f.buffer, f.mimeType || x.mime_type, x.filename), mimeType: f.mimeType || x.mime_type,
+        filename: x.filename || '', size: f.buffer.length };
+    } catch (err) { console.error('[WhatsApp] media', err.message); }   // message still shows, just without the file
+    return doc;
+  }
+  if (t === 'location' && m.location)
+    return { type: 'location', location: { latitude: m.location.latitude, longitude: m.location.longitude, name: m.location.name, address: m.location.address } };
+  if (t === 'contacts')
+    return { type: 'contacts', contacts: (m.contacts || []).map((c) => ({ name: c.name?.formatted_name || '', phones: (c.phones || []).map((p) => p.phone).filter(Boolean) })) };
+  return { type: 'unsupported', text: '' };
+}
+
 async function inbound(cfg, m, name) {
   const { tenantId } = cfg;
   if (await Message.exists({ wamid: m.id })) return;
   const digits = String(m.from || '');
   const phone = digits.slice(-10);
   if (!/^(91)?[6-9]\d{9}$/.test(digits)) return Event.create({ tenantId, result: 'invalid', phone: digits });
-  const text = m.text?.body || m.button?.text || m.interactive?.button_reply?.title || `[${m.type}]`;
-  await Message.create({ tenantId, phone, wamid: m.id, direction: 'in', text });
+  if (m.type === 'reaction') return;   // emoji reactions are not chat messages
+  const doc = await inboundDoc(cfg, m);
+  const text = doc.type === 'text' ? doc.text : doc.caption || `[${LABEL[doc.type] || m.type}]`;
+  await Message.create({ tenantId, phone, wamid: m.id, direction: 'in', ...doc });
 
   let lead = await Lead.findOne({ tenantId, $or: [{ phone }, { secondaryPhone: phone }] });
   const known = await Contact.exists({ tenantId, phone });
@@ -94,7 +168,7 @@ async function inbound(cfg, m, name) {
   }
 
   const set = { waId: digits, leadId: lead._id, lastInboundAt: new Date() };
-  const word = text.trim().toUpperCase();
+  const word = doc.type === 'text' ? text.trim().toUpperCase() : '';
   if (word === 'STOP' || word === 'START') set.optedOut = word === 'STOP';
   await Contact.updateOne({ tenantId, phone }, set, { upsert: true });
   if ('optedOut' in set) {
@@ -137,6 +211,25 @@ router.post('/webhook', (req, res) => {
   })().catch((err) => console.error('[WhatsApp]', err.message));
 });
 
+// ---- Chat media (public, signed link; no Authorization header needed) ----
+router.get('/media/:id', run(async (req, res) => {
+  const { exp, sig } = req.query;
+  const good = /^[a-f0-9]{64}$/.test(String(sig || '')) && Number(exp) > Date.now() &&
+    crypto.timingSafeEqual(Buffer.from(String(sig)), Buffer.from(mediaSig(req.params.id, Number(exp))));
+  if (!good) return res.sendStatus(403);
+  const msg = await Message.findById(req.params.id).select('media').lean();
+  if (!msg?.media?.key) return res.sendStatus(404);
+  const range = req.headers.range;
+  const obj = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: msg.media.key, ...(range ? { Range: range } : {}) }));
+  res.status(range && obj.ContentRange ? 206 : 200);
+  res.set({ 'Content-Type': msg.media.mimeType || obj.ContentType || 'application/octet-stream', 'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff',
+    'Content-Disposition': `inline; filename="${encodeURIComponent(msg.media.filename || 'file')}"` });
+  if (obj.ContentLength != null) res.set('Content-Length', String(obj.ContentLength));
+  if (obj.ContentRange) res.set('Content-Range', obj.ContentRange);
+  obj.Body.on('error', () => res.destroy()).pipe(res);
+}));
+
 router.use(auth);
 
 // ---- Chat in lead detail ----
@@ -152,17 +245,60 @@ const access = run(async (req, res, next) => {
 router.get('/chat/:leadId', access, run(async (req, res) => {
   const messages = await Message.find({ tenantId: req.user.tenantId, phone: req.lead.phone })
     .sort({ createdAt: -1 }).limit(100);
-  res.json({ messages: messages.reverse(), name: req.lead.name, phone: req.lead.phone, windowOpen: req.windowOpen,
+  res.json({ messages: messages.reverse().map(shape), name: req.lead.name, phone: req.lead.phone, windowOpen: req.windowOpen,
     windowEndsAt: req.contact?.lastInboundAt ? new Date(req.contact.lastInboundAt.getTime() + DAY) : null,
     optedOut: !!req.contact?.optedOut });
 }));
 router.post('/chat/:leadId', access, run(async (req, res) => {
-  const text = String(req.body.text || '').trim();
-  if (!text) return res.status(400).json({ message: 'Message is empty' });
   if (!req.windowOpen) return res.status(409).json({ message: '24 hour window is closed. Send a template.' });
   const cfg = await Config.findOne({ tenantId: req.user.tenantId });
   if (!cfg) return res.status(409).json({ message: 'WhatsApp is not connected' });
-  res.json(await send(cfg, req.lead.phone, req.contact.waId, text));
+  if (req.body.type === 'location') {
+    const { latitude, longitude, name, address } = req.body.location || {};
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180)
+      return res.status(400).json({ message: 'Invalid location' });
+    const loc = { latitude, longitude, name: String(name || '').slice(0, 100), address: String(address || '').slice(0, 300) };
+    return res.json(shape(await sendRaw(cfg, req.lead.phone, req.contact.waId, { type: 'location', location: loc }, { type: 'location', location: loc })));
+  }
+  const text = String(req.body.text || '').trim();
+  if (!text) return res.status(400).json({ message: 'Message is empty' });
+  res.json(shape(await send(cfg, req.lead.phone, req.contact.waId, text)));
+}));
+
+
+// Attachments: multipart { file, type, caption? }. Sends to Meta, keeps our own copy in R2 for the chat history.
+const MAX_MB = { image: 5, video: 16, audio: 16, document: 100 };
+const OK_MIME = { image: /^image\/(jpeg|png)$/, video: /^video\/(mp4|3gpp)$/, audio: /^audio\/(aac|mp4|mpeg|amr|ogg)/ };
+router.post('/chat/:leadId/media', access, (req, res, next) => uploadChat.single('file')(req, res, (err) => {
+  if (!err) return next();
+  res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ message: err.code === 'LIMIT_FILE_SIZE' ? 'File is too large (max 100 MB)' : err.message });
+}), run(async (req, res) => {
+  if (!req.file) return res.status(400).json({ message: 'File is required' });
+  if (!req.windowOpen) return res.status(409).json({ message: '24 hour window is closed. Send a template.' });
+  if (/\.(exe|bat|cmd|com|msi|apk|sh|js|jar|vbs|ps1|scr|dll)$/i.test(req.file.originalname || ''))
+    return res.status(400).json({ message: 'This file type is not allowed' });
+  const cfg = await Config.findOne({ tenantId: req.user.tenantId });
+  if (!cfg) return res.status(409).json({ message: 'WhatsApp is not connected' });
+
+  const mime = String(req.file.mimetype || 'application/octet-stream').toLowerCase();
+  let type = ['image', 'video', 'audio', 'document'].includes(req.body.type) ? req.body.type : 'document';
+  if (type !== 'document' && !OK_MIME[type].test(mime)) type = 'document';   // e.g. HEIC/WebP photo or MKV video: send as a file instead
+  const mb = req.file.size / 1024 / 1024;
+  if (mb > MAX_MB[type]) return res.status(413).json({ message: `${type[0].toUpperCase()}${type.slice(1)} must be under ${MAX_MB[type]} MB` });
+  const caption = type === 'audio' ? '' : String(req.body.caption || '').trim().slice(0, 1024);
+  const filename = String(req.file.originalname || 'file').slice(0, 120);
+
+  try {
+    const id = await uploadMedia(cfg, { buffer: req.file.buffer, mimetype: mime, originalname: filename });
+    const key = await putMedia(cfg.tenantId, req.file.buffer, mime, filename);
+    const payload = { id, ...(caption ? { caption } : {}), ...(type === 'document' ? { filename } : {}) };
+    const msg = await sendRaw(cfg, req.lead.phone, req.contact.waId, { type, [type]: payload },
+      { type, caption, text: caption, media: { key, mimeType: mime, filename, size: req.file.size } });
+    res.json(shape(msg));
+  } catch (err) {
+    if (err.meta) return res.status(400).json({ message: err.message });
+    throw err;
+  }
 }));
 
 // ---- Admin settings ----
@@ -280,12 +416,12 @@ router.get('/chats', run(async (req, res) => {
   const leads = await Lead.find({ _id: { $in: contacts.map((c) => c.leadId) }, tenantId }).select('name phone').lean();
   const byLead = new Map(leads.map((l) => [String(l._id), l]));
   const last = await Message.aggregate([{ $match: { tenantId, phone: { $in: contacts.map((c) => c.phone) } } },
-    { $sort: { createdAt: -1 } }, { $group: { _id: '$phone', text: { $first: '$text' }, dir: { $first: '$direction' }, at: { $first: '$createdAt' } } }]);
+    { $sort: { createdAt: -1 } }, { $group: { _id: '$phone', text: { $first: '$text' }, type: { $first: '$type' }, dir: { $first: '$direction' }, at: { $first: '$createdAt' } } }]);
   const lastBy = new Map(last.map((m) => [m._id, m]));
   const chats = contacts.filter((c) => byLead.has(String(c.leadId))).map((c) => {
     const l = byLead.get(String(c.leadId)), m = lastBy.get(c.phone);
     const ends = c.lastInboundAt ? new Date(c.lastInboundAt.getTime() + DAY) : null;
-    return { leadId: String(c.leadId), name: l.name || c.phone, phone: c.phone, lastText: m?.text || '', lastDir: m?.dir || '',
+    return { leadId: String(c.leadId), name: l.name || c.phone, phone: c.phone, lastText: m?.text || '', lastType: m?.type || 'text', lastDir: m?.dir || '',
       lastAt: m?.at || c.lastInboundAt, windowOpen: !!ends && ends.getTime() > Date.now(), windowEndsAt: ends, optedOut: !!c.optedOut };
   }).sort((a, b) => new Date(b.lastAt || 0) - new Date(a.lastAt || 0));
   res.json(chats);

@@ -14,7 +14,7 @@ const propertySchema = new mongoose.Schema({
   carpetArea:    { type: String, trim: true },
   buildupArea:   { type: String, trim: true },
   sanction:      { type: String, enum: ['Yes', 'No'], required: true },
-  parking:       { type: String, enum: ['Open', 'Covered', 'None'], required: true },
+  parking:       { type: String, enum: ['Open', 'Covered', 'Common', 'None'], required: true },
   water:         { type: String, enum: ['Municipal Corporation', 'Gram Panchayat', 'Tanker', 'Boring'], required: true },
   floor:         { type: String, required: true, trim: true },
 
