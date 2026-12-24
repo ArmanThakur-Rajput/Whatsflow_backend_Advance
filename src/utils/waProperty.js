@@ -17,6 +17,9 @@ const MAX_DAYS = 60;
 const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const loose = (s) => esc(String(s).trim()).replace(/\s+/g, '\\s*');          // "shewale wadi" ~ "shewalewadi"
 
+// "joyvilla" must find "Joy Villa" / "Joy-Villa": optional space or dash between every letter
+const fuzzy = (s) => String(s).replace(/[\s\-_.]+/g, '').split('').map(esc).join('[\\s\\-_.]*');
+
 const TYPE_RX = {
   flat: /flat|apartment/i, plot: /plot|land/i, bungalow: /bungalow|villa|row\s*house/i, shop: /shop|commercial|office/i,
 };
@@ -97,9 +100,14 @@ async function findProperties(wants, exclude = []) {
 
   // a project / society name the customer mentioned (e.g. from a video they saw)
   if (wants.project) {
-    const rx = new RegExp(loose(wants.project), 'i');
-    const items = await Property.find({ ...base, $or: [{ projectName: rx }, { society: rx }] }).sort({ createdAt: -1 }).limit(5).lean();
-    if (items.length) return { items, exact: true, nearby: false };
+    const rx = new RegExp(fuzzy(wants.project), 'i');
+    let items = await Property.find({ ...base, $or: [{ projectName: rx }, { society: rx }] }).sort({ createdAt: -1 }).limit(10).lean();
+    const n = wants.bhk && /(\d+(?:\.\d+)?)\s*(bhk|rk)/i.exec(wants.bhk);
+    if (n) {                                                   // the customer's BHK first, the rest after it
+      const bx = new RegExp(`\\b${esc(n[1])}\\s*${n[2]}`, 'i');
+      items = [...items.filter((p) => bx.test(p.flatConfig || '')), ...items.filter((p) => !bx.test(p.flatConfig || ''))];
+    }
+    if (items.length) return { items: items.slice(0, 5), exact: true, nearby: false };
     if (!wants.location) return { items: [], exact: true, nearby: false };
   }
 
@@ -139,6 +147,13 @@ async function findProperties(wants, exclude = []) {
   }
   return { items: [], exact: true, nearby: false };
 }
+
+// is this word the name of a project / society in our catalogue?
+const isProject = async (name) => {
+  if (!name || String(name).trim().length < 3) return false;
+  const rx = new RegExp(fuzzy(name), 'i');
+  return !!(await Property.exists({ status: { $nin: ['sold', 'rented'] }, $or: [{ projectName: rx }, { society: rx }] }));
+};
 
 const getProperty = (id) => Property.findById(id).lean();
 
@@ -219,4 +234,4 @@ async function bookVisit(lead, v, note) {
   return when;
 }
 
-module.exports = { findProperties, getProperty, shareUrl, offerText, describe, label, checkVisit, hasUpcomingVisit, bookVisit, parsePrice, FROM_H, TO_H };
+module.exports = { isProject, findProperties, getProperty, shareUrl, offerText, describe, label, checkVisit, hasUpcomingVisit, bookVisit, parsePrice, FROM_H, TO_H };

@@ -91,8 +91,8 @@ function buildMessages({ fields, pending, wants, history, texts }) {
   const system = `You are the WhatsApp assistant of a property management / real-estate business in India. Customers write in English, Hindi or Hinglish. You read the customer's NEW messages and report what they said, as JSON. The system (not you) decides what to send next.
 
 Fill these JSON keys:
-- "values": for each CRM field listed, the value the customer clearly gave, else null. Never guess. select fields: exactly one of the listed options, same spelling (map obvious synonyms, e.g. "flat" -> "Apartment" if that option exists, else null). number fields: plain number, no text or commas; 50 lakh = 5000000, 1.2 cr = 12000000, 80k = 80000, unless the field label names a unit such as "(Lakh)". date fields: YYYY-MM-DD. text fields: short clean value (e.g. locality), max 60 chars.
-- "wants": what property the customer wants NOW, only what these new messages state or change, else null for each key: {"project": project / society name the customer mentions|null, "location": area/locality/city, "type": "flat"|"plot"|"bungalow"|"shop"|null, "bhk": "1 BHK"|"2 BHK"|"1 RK"... |null, "intent": "buy"|"rent"|null, "max_budget": rupees number|null}. Write the location exactly as the customer wrote it, never correct or replace it. "commercial", "office", "showroom", "dukan" all mean type "shop". If a BHK is given ("2bhk", "2 bedroom") also set type "flat". A short answer to one of our questions is that thing: "Baner" to the location question is a location; "2bhk" / "plot" / "shop" to the property type question is the type; "50 lakh", "1 cr" or a bare number such as "50" (= 50 lakh) to the budget question is max_budget. Do not repeat requirements from earlier unless restated.
+- "values": for each CRM field listed, the value the customer clearly gave, else null. Never guess. select fields: exactly one of the listed options, same spelling; always the MOST SPECIFIC option: if the customer says "1bhk" / "2 bhk" and an option like "1 BHK" / "2 BHK" exists, use it, never a generic option such as "Flat" or "Apartment" (map obvious synonyms, e.g. "flat" -> "Apartment" if that option exists, else null). number fields: plain number, no text or commas; 50 lakh = 5000000, 1.2 cr = 12000000, 80k = 80000, unless the field label names a unit such as "(Lakh)". date fields: YYYY-MM-DD. text fields: short clean value (e.g. locality), max 60 chars.
+- "wants": what property the customer wants NOW, only what these new messages state or change, else null for each key: {"project": project / society name the customer mentions|null, "location": area/locality/city, "type": "flat"|"plot"|"bungalow"|"shop"|null, "bhk": "1 BHK"|"2 BHK"|"1 RK"... |null, "intent": "buy"|"rent"|null, "max_budget": rupees number|null}. If the customer names a project / building / society / scheme (e.g. "Joyvilla dikhao", "Kumar Prospera ka price"), put it in "project", not in "location". Write the location exactly as the customer wrote it, never correct or replace it. "commercial", "office", "showroom", "dukan" all mean type "shop". If a BHK is given ("2bhk", "2 bedroom") also set type "flat". A short answer to one of our questions is that thing: "Baner" to the location question is a location; "2bhk" / "plot" / "shop" to the property type question is the type; "50 lakh", "1 cr" or a bare number such as "50" (= 50 lakh) to the budget question is max_budget. Do not repeat requirements from earlier unless restated.
 - "answer": only when we are waiting for a yes/no (pending below is an offer or a visit question): "yes" if the customer agrees (haan, ok, dikhao, bhejo, interested ...), "no" if they decline (nahi, not interested, no ...), else null.
 - "visit": only if the customer names a day and/or time for a site visit: {"date": "YYYY-MM-DD" or null, "time": "HH:MM" 24h or null}. Today is ${weekday()}, ${todayString()} (India, IST). "kal" = tomorrow, "parso" = day after. "subah" without a time = null time; "shaam 5 baje" = 17:00. Otherwise null.
 - "reply": if the message is off-topic, odd, a question, a complaint or small talk, ONE short polite Hinglish sentence (max 20 words) that acknowledges it. NEVER state prices, availability, discounts, dates or promises, never invent facts about properties; for such questions say the team will share details. Do not ask anything in "reply". Normal answers and greetings: null.
@@ -217,6 +217,12 @@ async function think(job, cfg, contact) {
   const filled = [];
   for (const d of missing) {
     let raw = out?.values?.[d.key];
+    if (d.type === 'select' && roleOf(d) === 'type') {      // "1bhk" must be saved as the "1 BHK" option, not as generic "Flat"
+      const bhk = cleanWants(out?.wants).bhk;
+      const sq = (x) => String(x).toLowerCase().replace(/\\s+/g, '');
+      const opt = bhk && (d.options || []).find((o) => sq(o) === sq(bhk));
+      if (opt && (isEmpty(raw) || /flat|apartment/i.test(String(raw)))) raw = opt;
+    }
     if (isEmpty(raw) || /^(null|none|unknown|n\/?a|-)$/i.test(String(raw).trim())) continue;
     if (d.type === 'number' && typeof raw === 'string') raw = raw.replace(/[,\s]/g, '');
     if (d.type === 'text' && String(raw).length > 100) continue;
@@ -234,28 +240,44 @@ async function think(job, cfg, contact) {
 
   /* 2. what they want (merged with earlier), did anything change */
   const prevWants = session.wants || {};
-  const incoming = { ...wantsFromFields(defs, cf), ...cleanWants(out?.wants) };     // what they said beats what a field says
+  const said = cleanWants(out?.wants);                                    // what the customer said in THESE messages
+  const incoming = { ...wantsFromFields(defs, cf), ...said };             // what they said beats what a CRM field says
+  if (said.bhk && !said.type) incoming.type = 'flat';                      // "1bhk" -> flat-type search (the CRM field keeps "1 BHK")
+  const staleBhk = !!said.type && said.type !== 'flat' && !said.bhk;       // "shop chahiye" after "1bhk": forget the BHK
+  if (staleBhk) delete incoming.bhk;
   const wants = { ...prevWants };
+  if (staleBhk) delete wants.bhk;
   let changed = false;
   for (const [k, v] of Object.entries(incoming)) {
     if (String(v).toLowerCase() !== String(prevWants[k] ?? '').toLowerCase()) { wants[k] = v; changed = true; }
   }
-  if (incoming.location && incoming.location.toLowerCase() !== String(prevWants.location || '').toLowerCase()) {
+  if (!wants.project && incoming.location && incoming.location.toLowerCase() !== String(prevWants.location || '').toLowerCase()
+    && await wp.isProject(incoming.location)) { wants.project = incoming.location; changed = true; }
+  const newPlace = !!incoming.location && incoming.location.toLowerCase() !== String(prevWants.location || '').toLowerCase();
+  // a new area was asked for (not a project): the project from the earlier talk is forgotten
+  if (newPlace && wants.project && !said.project && String(wants.project).toLowerCase() !== incoming.location.toLowerCase()) delete wants.project;
+  if (newPlace) {
     session.candidates = []; session.declined = []; session.offeredProperty = undefined;     // new place: start the offers again
     session.visitDate = undefined; session.stage = 'qualify';
   }
 
-  const ans = out?.answer === 'yes' || out?.answer === 'no' ? out.answer : null;
-  const vIn = out?.visit && typeof out.visit === 'object' ? out.visit : null;
-  const timeIn = vIn?.time ? String(vIn.time) : null;
-  const dateISO = vIn?.date || (timeIn ? session.visitDate : null) || null;
-  let progress = filled.length > 0 || changed || !!ans || !!dateISO;
-  // type / BHK / budget / project changed while an offer was open ("nahi, 3bhk dikhao"): search again
-  const reqChanged = ['type', 'bhk', 'max_budget', 'project'].some((k) => prevWants[k] !== undefined && incoming[k] !== undefined && String(incoming[k]).toLowerCase() !== String(prevWants[k]).toLowerCase());
-  if (reqChanged && !ans && !dateISO && ['offered', 'visit_asked'].includes(session.stage)) {
+  // is the customer now talking about something other than the property on offer? (new project / BHK / type / budget)
+  const sq = (x) => String(x || '').toLowerCase().replace(/[\s\-_.]+/g, '');
+  const sameAsOffered = (k, v) => !!offered && ((k === 'bhk' && sq(offered.flatConfig).includes(sq(v)))
+    || (k === 'project' && (sq(offered.projectName).includes(sq(v)) || sq(offered.society).includes(sq(v)))));
+  const reqChanged = ['type', 'bhk', 'max_budget', 'project'].some((k) => incoming[k] !== undefined
+    && String(incoming[k]).toLowerCase() !== String(prevWants[k] ?? '').toLowerCase() && !sameAsOffered(k, incoming[k]));
+  if (reqChanged && ['offered', 'visit_asked'].includes(session.stage)) {
     session.candidates = []; session.declined = []; session.offeredProperty = undefined; session.visitDate = undefined; session.stage = 'qualify';
   }
 
+  // "yes" only counts for the property that is really on offer; a visit day only counts once its link was sent
+  const ans = (out?.answer === 'yes' || out?.answer === 'no') && ['offered', 'visit_asked'].includes(session.stage) ? out.answer : null;
+  const visitOpen = session.stage === 'visit_asked' || (session.stage === 'offered' && !!offered);
+  const vIn = visitOpen && out?.visit && typeof out.visit === 'object' ? out.visit : null;
+  const timeIn = vIn?.time ? String(vIn.time) : null;
+  const dateISO = vIn?.date || (timeIn ? session.visitDate : null) || null;
+  let progress = filled.length > 0 || changed || !!ans || !!dateISO;
   if (session.stage === 'closed' && !progress && !hasLink) {                 // closed chat and nothing new ("ok", "thanks"): stay quiet
     session.lastProcessedMsg = msgs[msgs.length - 1]._id;
     await session.save();
@@ -314,8 +336,9 @@ async function think(job, cfg, contact) {
     if (!dateISO) guard = false;
   }
 
-  /* 3b. a visit day / time was given */
-  if (guard && dateISO) {
+  /* 3b. a visit day / time was given: only after the property link was sent (3a above sends it first) */
+  const linkSent = !!session.visitProperty && (session.shared || []).some((x) => String(x.propertyId) === String(session.visitProperty));
+  if (guard && dateISO && linkSent) {
     const v = wp.checkVisit(dateISO, timeIn);
     if (v.error) { parts.push(T.visitErr[v.error]); session.visitDate = undefined; session.stage = 'visit_asked'; }
     else if (!v.time) { session.visitDate = dateISO; session.stage = 'visit_asked'; parts.push(T.askTime(v.date)); }
