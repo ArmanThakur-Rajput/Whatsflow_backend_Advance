@@ -31,6 +31,7 @@ const MAX_ASKS = 2;                  // ask the same field at most twice with no
 const HUMAN_QUIET_MS = (Number(process.env.HUMAN_QUIET_HOURS) || 5) * 60 * 60 * 1000;   // a team member replied: the bot stays silent for 5 hours
 
 let sendText = null;                 // injected from whatsapp.routes.js
+let sendRaw = null;                  // same, for interactive (dropdown) messages
 let started = false;
 let pausedUntil = 0;                 // set when Groq rate-limits us, so the worker stops hammering
 
@@ -82,6 +83,37 @@ function goodAsk(f, text) {
   return t;
 }
 const DEFAULT_TYPES = ['1 BHK', '2 BHK', 'Commercial', 'Shop', 'Plot'];
+
+/* ───────── dropdowns (WhatsApp interactive list messages) ───────── */
+// WhatsApp has no slider. The closest official control is a list (dropdown, max 10 rows), so budget = ranges + "type my own".
+const TYPE_ROWS = [
+  { id: 'type_1bhk', title: '1 BHK', w: { type: 'flat', bhk: '1 BHK' } },
+  { id: 'type_2bhk', title: '2 BHK', w: { type: 'flat', bhk: '2 BHK' } },
+  { id: 'type_3bhk', title: '3 BHK', w: { type: 'flat', bhk: '3 BHK' } },
+  { id: 'type_4bhk', title: '4 BHK+', w: { type: 'flat', bhk: '4 BHK' } },
+  { id: 'type_rowhouse', title: 'Row House', w: { type: 'bungalow' } },
+  { id: 'type_bungalow', title: 'Bungalow', w: { type: 'bungalow' } },
+  { id: 'type_commercial', title: 'Commercial', w: { type: 'shop' } },
+  { id: 'type_plot', title: 'Plot', w: { type: 'plot' } },
+];
+const BUDGET_ROWS = [
+  { id: 'bud_2500000', title: '25 Lakh tak', value: 2500000 },
+  { id: 'bud_5000000', title: '50 Lakh tak', value: 5000000 },
+  { id: 'bud_7500000', title: '75 Lakh tak', value: 7500000 },
+  { id: 'bud_10000000', title: '1 Cr tak', value: 10000000 },
+  { id: 'bud_15000000', title: '1.5 Cr tak', value: 15000000 },
+  { id: 'bud_20000000', title: '2 Cr tak', value: 20000000 },
+  { id: 'bud_30000000', title: '3 Cr tak', value: 30000000 },
+  { id: 'bud_50000000', title: '5 Cr tak', value: 50000000 },
+  { id: 'bud_100000000', title: '5 Cr se zyada', value: 100000000 },
+  { id: 'bud_custom', title: 'Apna budget likhein', custom: true },
+];
+const sq = (x) => String(x).toLowerCase().replace(/\s+/g, '');
+const UI = {
+  type: { body: 'Aap kis type ki property dekh rahe hain? Neeche se select kijiye.', button: 'Property type chunein', section: 'Property type', rows: TYPE_ROWS },
+  budget: { body: 'Aapka budget kitna hai? Neeche se range chuniye, ya apna specific budget likhne ke liye last option chuniye.', button: 'Budget chunein', section: 'Budget', rows: BUDGET_ROWS },
+};
+const fmtMoney = (n) => (n >= 1e7 ? `${+(n / 1e7).toFixed(2)} Cr` : `${+(n / 1e5).toFixed(2)} Lakh`);
 const URL_RX = /(?:https?:\/\/|www\.)\S+|\b(?:youtu\.be|youtube\.com|instagram\.com|facebook\.com|fb\.watch|99acres\.com|magicbricks\.com|housing\.com)\S*/i;
 const URL_ALL = new RegExp(URL_RX.source, 'gi');
 // which of the three questions (type -> budget -> location) a CRM field answers
@@ -206,7 +238,7 @@ async function think(job, cfg, contact) {
   // "unread" = newer than the last message we processed (by _id, which never ties, unlike timestamps)
   const unread = session.lastProcessedMsg ? { _id: { $gt: session.lastProcessedMsg } } : { createdAt: { $gt: new Date(Date.now() - DAY) } };
   const msgs = await Message.find({ tenantId, phone, direction: 'in', type: 'text', ...unread })
-    .sort({ _id: 1 }).limit(6).select('text').lean();
+    .sort({ _id: 1 }).limit(6).select('text pick').lean();
   if (!msgs.length) return { skip: 'no new messages' };
 
   // the last few messages before these, so "haan" / "kal 11 baje" make sense
@@ -225,16 +257,39 @@ async function think(job, cfg, contact) {
     : session.pendingRole ? { type: 'question', asking: { type: 'property type', budget: 'budget', location: 'location' }[session.pendingRole] } : null;
 
   const fields = missing.map((d) => ({ key: d.key, label: d.label, type: d.type, ...(d.type === 'select' ? { options: d.options } : {}) }));
-  const out = await chatJson(buildMessages({ fields, pending, wants: session.wants, history,
+  let out = await chatJson(buildMessages({ fields, pending, wants: session.wants, history,
     texts: msgs.map((m) => String(m.text || '').replace(URL_ALL, '[link]').slice(0, 1000)) }), { maxTokens: 450 });   // may throw → retried by the worker
+
+  // taps on our dropdowns are exact: they beat whatever the model read from the row's title
+  let pickType = null, pickBudget = null, pickCustom = false;
+  for (const m of msgs) {
+    const id = m.pick?.id;
+    if (!id) continue;
+    const tr = TYPE_ROWS.find((r) => r.id === id);
+    const br = BUDGET_ROWS.find((r) => r.id === id);
+    if (tr) pickType = tr;
+    if (br) { if (br.custom) pickCustom = true; else { pickBudget = br.value; pickCustom = false; } }
+  }
+  out = out && typeof out === 'object' ? out : {};
+  if (pickType || pickBudget) {
+    out.wants = { ...(out.wants && typeof out.wants === 'object' ? out.wants : {}) };
+    if (pickType) { out.wants.type = pickType.w.type; out.wants.bhk = pickType.w.bhk || null; }
+    if (pickBudget) out.wants.max_budget = pickBudget;
+  }
+  if (pickCustom) session.budgetCustom = true;
+  if (pickBudget) session.budgetCustom = false;
 
   /* 1. custom fields: validate with the app's own rules, write ONLY if still empty */
   const filled = [];
   for (const d of missing) {
     let raw = out?.values?.[d.key];
+    if (pickType && d.type === 'select' && roleOf(d) === 'type') { const o = (d.options || []).find((x) => sq(x) === sq(pickType.title)); if (o) raw = o; }
+    if (pickBudget && roleOf(d) === 'budget') {
+      if (d.type === 'number') raw = pickBudget / (/cr/i.test(d.label) ? 1e7 : /lakh|lac/i.test(d.label) ? 1e5 : 1);
+      else if (d.type === 'text') raw = fmtMoney(pickBudget);
+    }
     if (d.type === 'select' && roleOf(d) === 'type') {      // "1bhk" must be saved as the "1 BHK" option, not as generic "Flat"
       const bhk = cleanWants(out?.wants).bhk;
-      const sq = (x) => String(x).toLowerCase().replace(/\s+/g, '');
       const opt = bhk && (d.options || []).find((o) => sq(o) === sq(bhk));
       if (opt && (isEmpty(raw) || /flat|apartment/i.test(String(raw)))) raw = opt;
     }
@@ -276,7 +331,7 @@ async function think(job, cfg, contact) {
   // the customer really told us something now (not just values that were already in the CRM)
   const stated = filled.length > 0 || ['type', 'bhk', 'location', 'max_budget', 'project'].some((k) => said[k] !== undefined);
 
-  const chat = clean1(out?.reply);
+  const chat = (pickType || pickBudget || pickCustom) ? '' : clean1(out?.reply);   // a dropdown tap needs no small-talk answer
   const parts = [];                      // message pieces, joined into ONE WhatsApp message
 
   const company = process.env.BOT_COMPANY_NAME || 'Kin Property Management';
@@ -286,14 +341,18 @@ async function think(job, cfg, contact) {
   const fmtBudget = (n) => (n >= 1e7 ? `${+(n / 1e7).toFixed(2)} Cr` : n ? `${+(n / 1e5).toFixed(2)} Lakh` : '-');
 
   // fixed order: 1) property type  2) budget  3) location. Nothing else is asked.
+  let ui = null;                       // dropdown to send instead of a plain text question
   const askNextField = () => {
     session.pendingKey = undefined; session.pendingRole = undefined;
     const known = { type: hasType, budget: !!wants.max_budget, location: !!locName };
     for (const role of ['type', 'budget', 'location']) {
       if (known[role]) continue;
       const f = left.find((d) => roleOf(d) === role);                 // the CRM field this question fills, if there is one
-      parts.push(role === 'type' ? T.askType(f?.type === 'select' && f.options?.length ? f.options : DEFAULT_TYPES)
-        : role === 'budget' ? T.askBudget : T.askLocation);
+      if (role === 'type') { parts.push(UI.type.body); ui = 'type'; }
+      else if (role === 'budget') {
+        if (session.budgetCustom) parts.push('Theek hai, apna budget likh dijiye, jaise 85 lakh ya 1.2 crore.');
+        else { parts.push(UI.budget.body); ui = 'budget'; }
+      } else parts.push(T.askLocation);
       if (f) session.pendingKey = f.key; else session.pendingRole = role;
       if (role === 'budget') session.budgetAsked = true;
       return true;
@@ -364,11 +423,26 @@ async function think(job, cfg, contact) {
   session.status = ['visit_booked', 'closed'].includes(session.stage) ? 'completed' : stall ? 'stalled' : 'active';
   await session.save();
   await notifyTeam(tenantId, lead, events);
-  return { reply, filled: filled.length, notify: reply ? notify : null };
+  return { reply, ui: reply ? ui : null, filled: filled.length, notify: reply ? notify : null };
 }
 
 async function deliver(job, cfg, contact) {
-  const msg = await sendText(cfg, job.phone, contact.waId, job.replyText, { ai: true });
+  let msg;
+  const ui = UI[job.replyUi];
+  if (ui && sendRaw) {
+    // body = intro + question; the dropdown is the answer box
+    const body = String(job.replyText).slice(0, 1024);
+    const payload = { type: 'interactive', interactive: { type: 'list', body: { text: body },
+      action: { button: ui.button, sections: [{ title: ui.section, rows: ui.rows.map((r) => ({ id: r.id, title: r.title })) }] } } };
+    try {
+      msg = await sendRaw(cfg, job.phone, contact.waId, payload, { type: 'text', text: body, ai: true });
+    } catch (err) {
+      if (!err.meta) throw err;                       // network problem: let the worker retry
+      console.error('[WA-AI] dropdown rejected, sending text:', err.message);
+      const names = ui.rows.map((r) => r.title).join(', ');
+      msg = await sendText(cfg, job.phone, contact.waId, `${body}\n${names}`, { ai: true });
+    }
+  } else msg = await sendText(cfg, job.phone, contact.waId, job.replyText, { ai: true });
   await AiSession.updateOne({ tenantId: job.tenantId, phone: job.phone }, { lastAskedAt: new Date(), lastActivityAt: new Date() });
   return msg;
 }
@@ -388,8 +462,8 @@ async function runJob(job) {
     const r = await think(job, cfg, contact);
     if (!r.reply) return end('skipped', r.skip || 'nothing to send');
     // save the decision, so a retry of the SEND never calls Groq or fills fields twice
-    job.stage = 'send'; job.replyText = r.reply; job.notifyTitle = r.notify?.title || ''; job.notifyMsg = r.notify?.text || '';
-    await AiJob.updateOne({ _id: job._id }, { stage: 'send', replyText: r.reply, notifyTitle: job.notifyTitle, notifyMsg: job.notifyMsg });
+    job.stage = 'send'; job.replyText = r.reply; job.replyUi = r.ui || ''; job.notifyTitle = r.notify?.title || ''; job.notifyMsg = r.notify?.text || '';
+    await AiJob.updateOne({ _id: job._id }, { stage: 'send', replyText: r.reply, replyUi: job.replyUi, notifyTitle: job.notifyTitle, notifyMsg: job.notifyMsg });
   }
   await deliver(job, cfg, contact);
   // the reply is out: tell the team (in-app + push) once, so they can follow up from the app
@@ -440,7 +514,7 @@ async function loop() {
   setTimeout(loop, delay);
 }
 
-function configure({ send }) { sendText = send; }
+function configure({ send, sendRaw: raw }) { sendText = send; sendRaw = raw; }
 function start() {
   if (started) return;
   started = true;

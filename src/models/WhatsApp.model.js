@@ -18,6 +18,7 @@ exports.Message = make('WaMessage', { tenantId: tenant, phone: String, wamid: St
   location: { latitude: Number, longitude: Number, name: String, address: String },
   contacts: [{ _id: false, name: String, phones: [String] }],
   status: String, broadcastId: { type: Schema.Types.ObjectId, ref: 'WaBroadcast' },
+  pick: { _id: false, id: String },          // id of the list row / button the customer tapped (interactive reply)
   ai: { type: Boolean, default: false } },   // true = sent by the chatbot
   [{ wamid: 1 }, { unique: true, sparse: true }], [{ tenantId: 1, phone: 1, createdAt: -1 }]);
 exports.Event = make('WaEvent', { tenantId: tenant, result: String, phone: String },
@@ -49,6 +50,7 @@ const sess = new Schema({
   lang: { type: String, default: 'en' },   // en | hinglish: language the customer writes in
   pendingKey: String,                 // custom-field key we asked for last
   pendingRole: String,                // type | budget | location: what we asked last when no CRM field is behind the question
+  budgetCustom: { type: Boolean, default: false },   // customer tapped "type my own budget": ask the budget as plain text
   budgetAsked: { type: Boolean, default: false },   // budget question was asked once (a customer who ignores it still gets offers)
   visitRequested: { type: Boolean, default: false },   // the customer asked for a site visit (booking does not wait for a link)
   searchKey: String,                  // requirement snapshot of the last property search, so the same search is not repeated
@@ -70,7 +72,7 @@ const job = new Schema({
   stage: { type: String, enum: ['extract', 'send'], default: 'extract' },
   runAt: { type: Date, default: Date.now }, lockedAt: Date,
   attempts: { type: Number, default: 0 }, lastError: String, note: String,
-  replyText: String, nextKey: String, closing: Boolean, notifyTitle: String, notifyMsg: String,   // saved between the "think" step and the "send" step
+  replyText: String, replyUi: String, nextKey: String, closing: Boolean, notifyTitle: String, notifyMsg: String,   // saved between the "think" step and the "send" step
 }, { timestamps: true });
 job.index({ status: 1, runAt: 1 });
 job.index({ tenantId: 1, phone: 1, status: 1 });

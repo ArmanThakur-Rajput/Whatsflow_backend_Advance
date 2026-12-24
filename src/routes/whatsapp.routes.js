@@ -123,7 +123,10 @@ async function inboundDoc(cfg, m) {
   const t = m.type;
   if (t === 'text') return { type: 'text', text: m.text?.body || '' };
   if (t === 'button') return { type: 'text', text: m.button?.text || '' };
-  if (t === 'interactive') return { type: 'text', text: m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || '' };
+  if (t === 'interactive') {
+    const rep = m.interactive?.list_reply || m.interactive?.button_reply;   // tapped row of our dropdown
+    return { type: 'text', text: rep?.title || '', ...(rep?.id ? { pick: { id: String(rep.id).slice(0, 60) } } : {}) };
+  }
   if (['image', 'video', 'audio', 'document', 'sticker'].includes(t)) {
     const x = m[t] || {};
     const doc = { type: t, caption: x.caption || '', text: x.caption || '',
@@ -570,7 +573,7 @@ router.post('/broadcasts', wa(async (req, res) => {
   })().catch((err) => Broadcast.updateOne({ _id: job._id }, { status: 'failed', error: err.message }).catch(() => {}));
 }));
 
-bot.configure({ send });
+bot.configure({ send, sendRaw });
 bot.start();
 
 module.exports = router;
