@@ -45,6 +45,9 @@ const sess = new Schema({
   visit: { _id: false, date: String, time: String, label: String },                      // the booked site visit
   lang: { type: String, default: 'en' },   // en | hinglish: language the customer writes in
   pendingKey: String,                 // custom-field key we asked for last
+  pendingRole: String,                // type | budget | location: what we asked last when no CRM field is behind the question
+  budgetAsked: { type: Boolean, default: false },   // budget question was asked once (a customer who ignores it still gets offers)
+  searchKey: String,                  // requirement snapshot of the last property search, so the same search is not repeated
   asks: { type: Number, default: 0 }, // times in a row we asked for pendingKey without an answer
   lastAskedAt: Date,
   lastProcessedMsg: Schema.Types.ObjectId,   // _id of the newest customer message the bot has already read
