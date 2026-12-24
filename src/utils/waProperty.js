@@ -101,13 +101,21 @@ async function findProperties(wants, exclude = []) {
   // a project / society name the customer mentioned (e.g. from a video they saw)
   if (wants.project) {
     const rx = new RegExp(fuzzy(wants.project), 'i');
-    let items = await Property.find({ ...base, $or: [{ projectName: rx }, { society: rx }] }).sort({ createdAt: -1 }).limit(10).lean();
-    const n = wants.bhk && /(\d+(?:\.\d+)?)\s*(bhk|rk)/i.exec(wants.bhk);
-    if (n) {                                                   // the customer's BHK first, the rest after it
-      const bx = new RegExp(`\\b${esc(n[1])}\\s*${n[2]}`, 'i');
-      items = [...items.filter((p) => bx.test(p.flatConfig || '')), ...items.filter((p) => !bx.test(p.flatConfig || ''))];
+    const all = await Property.find({ ...base, $or: [{ projectName: rx }, { society: rx }] }).sort({ createdAt: -1 }).limit(30).lean();
+    if (all.length) {
+      const n = wants.bhk && /(\d+(?:\.\d+)?)\s*(bhk|rk)/i.exec(wants.bhk);
+      const bx = n ? new RegExp(`\\b${esc(n[1])}\\s*${n[2]}`, 'i') : null;
+      const trx = TYPE_RX[wants.type];
+      const bhkOk = (p) => !bx || bx.test(p.flatConfig || '');
+      const typeOk = (p) => !trx || !!bx || trx.test(p.propertyType || '') || trx.test(p.flatConfig || '');   // a BHK already says "flat"
+      const budOk = (p) => inBudget([p]).length > 0;
+      const good = all.filter((p) => bhkOk(p) && typeOk(p) && budOk(p));
+      if (good.length) return { items: good.slice(0, 5), exact: true, nearby: false };       // right BHK / type AND inside the budget
+      // nothing in this project fits: offer the closest ones, and say so (never as a normal match)
+      const score = (p) => (bhkOk(p) ? 2 : 0) + (budOk(p) ? 2 : 0) + (typeOk(p) ? 1 : 0);
+      const ranked = [...all].sort((x, y) => score(y) - score(x));
+      return { items: ranked.slice(0, 5), exact: false, nearby: false };
     }
-    if (items.length) return { items: items.slice(0, 5), exact: true, nearby: false };
     if (!wants.location) return { items: [], exact: true, nearby: false };
   }
 
@@ -182,7 +190,16 @@ function offerText(p, { exact = true, wants = {}, another = false, nearby = fals
       ? `${wants.location} me abhi koi property nahi hai, lekin paas me ${p.location} me ek ${label(p)} hai${facts}. Aap dekhna chahenge?`
       : `${wants.location} ke aas-paas ${asked} to abhi nahi hai, lekin ${p.location} me ek ${label(p)} hai${facts}. Aap dekhna chahenge?`;
   }
-  if (!exact) return `${wants.location} me ${asked} to abhi nahi hai, lekin ek ${label(p)} hai${facts}. Aap dekhna chahenge?`;
+  if (!exact) {
+    const where = wants.location || wants.project;
+    const bn = /(\d+(?:\.\d+)?)\s*(bhk|rk)/i.exec(wants.bhk || '');
+    const bhkOk = !bn || new RegExp(`\\b${esc(bn[1])}\\s*${bn[2]}`, 'i').test(p.flatConfig || '');
+    const x = priceOf(p);
+    const over = wants.max_budget && x != null && x > wants.max_budget * 1.15;
+    const fmt = (v) => (v >= 1e7 ? `${+(v / 1e7).toFixed(2)} crore` : `${+(v / 1e5).toFixed(1)} lakh`);
+    if (bhkOk && over) return `${where} me ${fmt(wants.max_budget)} ke budget me abhi kuch nahi hai, lekin ek ${label(p)} hai${facts}. Aap dekhna chahenge?`;
+    return `${where} me ${asked} to abhi nahi hai, lekin ek ${label(p)} hai${facts}. Aap dekhna chahenge?`;
+  }
   return `${another ? 'Ek aur option hai: ' : 'Humare paas '}${p.location} me ${another ? '' : 'ek '}${label(p)} hai${facts}. Aap dekhna chahenge?`;
 }
 
