@@ -9,6 +9,7 @@ const Lead = require('../models/Lead.model');
 const User = require('../models/User.model');
 const multer = require('multer');
 const { Config, Contact, Message, Event, Broadcast } = require('../models/WhatsApp.model');
+const bot = require('../utils/waAiBot');
 const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 16 * 1024 * 1024 } });
 // chat attachments: WhatsApp allows up to 100 MB for documents; per-type limits are checked in sendChatMedia
@@ -78,10 +79,10 @@ const sendRaw = async (cfg, phone, waId, body, doc) => {
   const r = await graph(`${cfg.phoneNumberId}/messages`, open(cfg.token), { messaging_product: 'whatsapp', to: waId, ...body });
   return Message.create({ tenantId: cfg.tenantId, phone, wamid: r.messages?.[0]?.id, direction: 'out', status: 'sent', ...doc });
 };
-const send = async (cfg, phone, waId, text) => {
+const send = async (cfg, phone, waId, text, extra = {}) => {
   const r = await graph(`${cfg.phoneNumberId}/messages`, open(cfg.token),
     { messaging_product: 'whatsapp', to: waId, type: 'text', text: { body: text } });
-  return Message.create({ tenantId: cfg.tenantId, phone, wamid: r.messages?.[0]?.id, direction: 'out', text });
+  return Message.create({ tenantId: cfg.tenantId, phone, wamid: r.messages?.[0]?.id, direction: 'out', text, ...extra });
 };
 
 // delivery receipts: sent -> delivered -> read (counted once per message)
@@ -181,6 +182,10 @@ async function inbound(cfg, m, name) {
     $or: [{ lastPushAt: null }, { lastPushAt: { $lt: new Date(Date.now() - 600000) } }] },
     { lastPushAt: new Date() });
   if (claimed) await notify(tenantId, lead, text);
+
+  // chatbot: only plain text, and never for STOP / START
+  if (doc.type === 'text' && !('optedOut' in set) && text.trim())
+    await bot.enqueue(cfg, phone).catch((err) => console.error('[WA-AI] enqueue', err.message));
 }
 
 // ---- Meta webhook (public) ----
@@ -352,6 +357,14 @@ router.get('/stats', run(async (req, res) => {
   const rows = await Event.aggregate([{ $match: { tenantId: req.user.tenantId, createdAt } },
     { $group: { _id: '$result', n: { $sum: 1 } } }]);
   res.json({ new: 0, invalid: 0, failed: 0, duplicate: 0, ...Object.fromEntries(rows.map((r) => [r._id, r.n])) });
+}));
+
+// ---- Chatbot activity (admin) ----
+router.get('/chatbot', run(async (req, res) => res.json(await bot.overview(req.user.tenantId))));
+router.patch('/chatbot/settings', run(async (req, res) => {
+  const c = await Config.findOneAndUpdate({ tenantId: req.user.tenantId }, { aiEnabled: !!req.body.enabled }, { new: true });
+  if (!c) return res.status(409).json({ message: 'WhatsApp is not connected' });
+  res.json({ enabled: c.aiEnabled !== false });
 }));
 
 // ---- helpers for templates / broadcasts ----
@@ -556,5 +569,8 @@ router.post('/broadcasts', wa(async (req, res) => {
     await Broadcast.updateOne({ _id: job._id }, { status: 'completed' });
   })().catch((err) => Broadcast.updateOne({ _id: job._id }, { status: 'failed', error: err.message }).catch(() => {}));
 }));
+
+bot.configure({ send });
+bot.start();
 
 module.exports = router;

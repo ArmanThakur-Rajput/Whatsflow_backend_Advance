@@ -1,0 +1,11 @@
+# add to backend .env
+GROQ_API_KEY=gsk_xxxxxxxx
+# optional (default: llama-3.3-70b-versatile). Higher free-tier limits: llama-3.1-8b-instant
+# GROQ_MODEL=llama-3.1-8b-instant
+# Property links use BACKEND_URL (already used by the Share button), e.g. https://api.yourdomain.com
+# Site visits are accepted only between these hours (IST, 24h). Defaults 9 and 20
+# VISIT_HOURS_FROM=9
+# VISIT_HOURS_TO=20
+
+# Name the bot uses when it introduces itself (default: Kin Property Management)
+# BOT_COMPANY_NAME=Kin Property Management

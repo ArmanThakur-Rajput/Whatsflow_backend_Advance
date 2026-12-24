@@ -9,7 +9,7 @@ const timelineSchema = new mongoose.Schema({
   type: {
     type: String,
     enum: ['created', 'status_changed', 'note_added',
-      'followup_added', 'assigned', 'appointment_set', 'visit_update'],
+      'followup_added', 'assigned', 'appointment_set', 'visit_update', 'whatsapp_ai'],
   },
   description: String,
 }, { timestamps: true });
