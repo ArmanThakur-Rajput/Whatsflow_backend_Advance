@@ -47,7 +47,10 @@ const T = {   // always Hinglish. Fixed wording wherever facts (property, date, 
   askType: (o) => `Aap kis type ki property dekh rahe hain? ${listOptions(o)}?`,
   askBudget: 'Aapka budget kitna hai? Jaise 50 lakh ya 1 crore.',
   askLocation: 'Aapko kis area ya location me property chahiye?',
-  linkCant: 'Main link open nahi kar sakta, isliye us video/post ki details yahan bata dijiye: project ka naam, location, kitne BHK ya kaunsi property (shop, plot...) aur budget.',
+  linkCant: 'Main link open nahi kar sakta, isliye price ya details abhi nahi bata sakta. Humari team jaldi hi aapko contact karegi. Agar aap apni specific requirement team ko bhejna chahte hain to yahan bata sakte hain.',
+  askIntent: 'Kya aap property dekh rahe hain?',
+  notLooking: 'Theek hai, koi baat nahi! Kabhi property ki zarurat ho to yahan message kar dijiye. Dhanyavaad!',
+  noted: 'Theek hai, aapki requirement team ko bata di hai. Humari team jaldi hi aapko contact karegi.',
   offerAgain: 'Kya aap is property ko dekhna chahenge? Haan ya na bata dijiye.',
   link: (url) => `Ye raha property ka link, photos aur details yahan dekh sakte hain:\n${url}`,
   visitAsk: 'Aap site visit ke liye kab aa sakte hain? Din aur time bata dijiye, hum fix kar denge.',
@@ -61,6 +64,8 @@ const T = {   // always Hinglish. Fixed wording wherever facts (property, date, 
   booked: (v, agent, prop) => `Done! ${v.date} ko ${v.time} par site visit fix kar di hai${prop ? ` (${prop})` : ''}. ${agent ? `Hamare agent ${agent}` : 'Humare agent'} aapse contact karenge. Dhanyavaad!`,
   alreadyBooked: (when) => `Aapki site visit pehle se ${when} ko fix hai. Badalni ho to humari team aapse baat kar legi.`,
   done: 'Dhanyavaad! Humari team aapse jaldi sampark karegi.',
+  // last message of the chat: no link, no offer. After this the bot stays silent and the team follows up from the app.
+  final: (loc, company) => `Dhanyavaad! Aapne jo location bheji hai, ${loc}, uske liye humare paas multiple options available hain. Humari team jaldi hi aapko contact karegi.\n\nThank you,\nTeam ${company}`,
   visitErr: {
     past: 'Ye time nikal chuka hai. Aane wale kisi din aur time bata dijiye.',
     far: 'Kripya agle 2 mahine ke andar ka din bataiye.',
@@ -93,7 +98,7 @@ function buildMessages({ fields, pending, wants, history, texts }) {
 Fill these JSON keys:
 - "values": for each CRM field listed, the value the customer clearly gave, else null. Never guess. select fields: exactly one of the listed options, same spelling; always the MOST SPECIFIC option: if the customer says "1bhk" / "2 bhk" and an option like "1 BHK" / "2 BHK" exists, use it, never a generic option such as "Flat" or "Apartment" (map obvious synonyms, e.g. "flat" -> "Apartment" if that option exists, else null). number fields: plain number, no text or commas; 50 lakh = 5000000, 1.2 cr = 12000000, 80k = 80000, unless the field label names a unit such as "(Lakh)". date fields: YYYY-MM-DD. text fields: short clean value (e.g. locality), max 60 chars.
 - "wants": what property the customer wants NOW, only what these new messages state or change, else null for each key: {"project": project / society name the customer mentions|null, "location": area/locality/city, "type": "flat"|"plot"|"bungalow"|"shop"|null, "bhk": "1 BHK"|"2 BHK"|"1 RK"... |null, "intent": "buy"|"rent"|null, "max_budget": rupees number|null}. If the customer names a project / building / society / scheme (e.g. "Joyvilla dikhao", "Kumar Prospera ka price"), put it in "project", not in "location". Write the location exactly as the customer wrote it, never correct or replace it. "commercial", "office", "showroom", "dukan" all mean type "shop". If a BHK is given ("2bhk", "2 bedroom") also set type "flat". A short answer to one of our questions is that thing: "Baner" to the location question is a location; "2bhk" / "plot" / "shop" to the property type question is the type; "50 lakh", "1 cr" or a bare number such as "50" (= 50 lakh) to the budget question is max_budget. Do not repeat requirements from earlier unless restated.
-- "answer": only when we are waiting for a yes/no (pending below is an offer or a visit question): "yes" if the customer agrees (haan, ok, dikhao, bhejo, interested ...), "no" if they decline (nahi, not interested, no ...), else null.
+- "answer": only when we are waiting for a yes/no (pending below is an offer, a visit question or intent_question = "are you looking for a property?"): "yes" if the customer agrees (haan, ok, dikhao, bhejo, interested, haan property chahiye ...), "no" if they decline (nahi, not interested, no, I am a broker / agent ...), else null. For intent_question answer "yes" only if they clearly say they want / are looking for a property.
 - "visit": only if the customer names a day and/or time for a site visit: {"date": "YYYY-MM-DD" or null, "time": "HH:MM" 24h or null}. Today is ${weekday()}, ${todayString()} (India, IST). "kal" = tomorrow, "parso" = day after. "subah" without a time = null time; "shaam 5 baje" = 17:00. Otherwise null.
 - "visit_request": true when the customer asks for / agrees to a site visit ("site visit kar do", "visit karna hai", "dekhne aana hai", "kal aata hu"), else false.
 - "reply": if the message is off-topic, odd, a question, a complaint or small talk, ONE short polite Hinglish sentence (max 20 words) that acknowledges it. NEVER state prices, availability, discounts, dates or promises, never invent facts about properties; for such questions say the team will share details. Do not ask anything in "reply". Normal answers and greetings: null.
@@ -114,13 +119,13 @@ Return ONLY JSON: {"values": {...}, "wants": {...}, "answer": null, "visit": nul
 }
 
 /* ───────── notifications (in-app list + push) ───────── */
-async function notifyTeam(tenantId, lead, events) {
+async function notifyTeam(tenantId, lead, events, forcedTitle) {
   if (!events.length) return;
   try {
     const users = await User.find({ tenantId, isActive: true, $or: [{ role: 'admin' }, { _id: lead.assignedTo }] }).select('_id pushTokens');
     if (!users.length) return;
     const visit = events.find((e) => e.startsWith('Site visit booked'));
-    const title = visit ? `AI booked a site visit: ${lead.name}` : `AI update: ${lead.name}`;
+    const title = forcedTitle || (visit ? `AI booked a site visit: ${lead.name}` : `AI update: ${lead.name}`);
     const message = events.join(' · ');
     const data = { type: 'whatsapp_ai', leadId: String(lead._id) };
     await Notification.insertMany(users.map((u) => ({ tenantId, user: u._id, title, message, type: 'success', data })));
@@ -179,8 +184,11 @@ async function think(job, cfg, contact) {
 
   let session = await AiSession.findOne({ tenantId, phone });
   // no chat yet and nothing to collect: this lead is handled by the team, stay out
-  if (!session && !missing.length) return { skip: defs.length ? 'all fields filled' : 'no custom fields' };
-  if (session && session.stage === 'visit_booked') return { skip: 'visit already booked' };
+  // the bot only starts a chat when the lead still has something to collect (an empty field, and type / budget / location not all known yet)
+  const core = wantsFromFields(defs, cf);
+  const coreDone = !!(core.type || core.bhk) && !!core.max_budget && !!core.location;
+  if (!session && (!missing.length || coreDone)) return { skip: defs.length ? 'all fields filled' : 'no custom fields' };
+  if (session && ['offered', 'visit_asked', 'visit_booked'].includes(session.stage)) session.stage = 'closed';   // chats from the old property-offer flow
 
   // a human is already talking to this customer: stay silent for HUMAN_QUIET_MS. The customer's messages written meanwhile are
   // marked as read, so the bot does not answer old messages when the quiet time is over.
@@ -210,7 +218,8 @@ async function think(job, cfg, contact) {
 
   const offered = session.stage === 'offered' && session.offeredProperty ? await wp.getProperty(session.offeredProperty) : null;
   const pendingField = defs.find((d) => d.key === session.pendingKey);
-  const pending = session.stage === 'offered' ? { type: 'offer', property: offered ? wp.describe(offered) : '' }
+  const pending = session.stage === 'intent' && session.intentAsked ? { type: 'intent_question', question: 'Kya aap property dekh rahe hain?' }
+    : session.stage === 'offered' ? { type: 'offer', property: offered ? wp.describe(offered) : '' }
     : session.stage === 'visit_asked' ? { type: 'visit_question', date_already_given: session.visitDate || null }
     : pendingField ? { type: 'field', field: pendingField.label }
     : session.pendingRole ? { type: 'question', asking: { type: 'property type', budget: 'budget', location: 'location' }[session.pendingRole] } : null;
@@ -263,62 +272,23 @@ async function think(job, cfg, contact) {
   }
   if (!wants.project && incoming.location && incoming.location.toLowerCase() !== String(prevWants.location || '').toLowerCase()
     && await wp.isProject(incoming.location)) { wants.project = incoming.location; changed = true; }
-  const newPlace = !!incoming.location && incoming.location.toLowerCase() !== String(prevWants.location || '').toLowerCase();
-  // a new area was asked for (not a project): the project from the earlier talk is forgotten
-  if (newPlace && wants.project && !said.project && String(wants.project).toLowerCase() !== incoming.location.toLowerCase()) delete wants.project;
-  if (newPlace) {
-    session.candidates = []; session.declined = []; session.offeredProperty = undefined;     // new place: start the offers again
-    session.visitDate = undefined; session.stage = 'qualify';
-  }
-
-  // is the customer now talking about something other than the property on offer? (new project / BHK / type / budget)
-  const sq = (x) => String(x || '').toLowerCase().replace(/[\s\-_.]+/g, '');
-  const sameAsOffered = (k, v) => !!offered && ((k === 'bhk' && sq(offered.flatConfig).includes(sq(v)))
-    || (k === 'project' && (sq(offered.projectName).includes(sq(v)) || sq(offered.society).includes(sq(v)))));
-  const reqChanged = ['type', 'bhk', 'max_budget', 'project'].some((k) => incoming[k] !== undefined
-    && String(incoming[k]).toLowerCase() !== String(prevWants[k] ?? '').toLowerCase() && !sameAsOffered(k, incoming[k]));
-  if (reqChanged && ['offered', 'visit_asked'].includes(session.stage)) {
-    session.candidates = []; session.declined = []; session.offeredProperty = undefined; session.visitDate = undefined; session.stage = 'qualify';
-  }
-
-  // "yes" only counts for the property that is really on offer; a visit day only counts once its link was sent
-  const wantsVisit = out?.visit_request === true && session.stage !== 'visit_booked';
-  if (wantsVisit) session.visitRequested = true;          // the customer asked for it: booking does not wait for a link
-  const ans = (out?.answer === 'yes' || out?.answer === 'no') && ['offered', 'visit_asked'].includes(session.stage) ? out.answer : null;
-  const visitOpen = wantsVisit || session.stage === 'visit_asked' || (session.stage === 'offered' && !!offered);
-  const vIn = visitOpen && out?.visit && typeof out.visit === 'object' ? out.visit : null;
-  const timeIn = vIn?.time ? String(vIn.time) : null;
-  const dateISO = vIn?.date || (timeIn ? session.visitDate : null) || null;
-  let progress = filled.length > 0 || changed || !!ans || !!dateISO || wantsVisit;
-  if (session.stage === 'closed' && !progress && !hasLink) {                 // closed chat and nothing new ("ok", "thanks"): stay quiet
-    session.lastProcessedMsg = msgs[msgs.length - 1]._id;
-    await session.save();
-    return { skip: 'chat closed, nothing new' };
-  }
+  const progress = filled.length > 0 || changed;
+  // the customer really told us something now (not just values that were already in the CRM)
+  const stated = filled.length > 0 || ['type', 'bhk', 'location', 'max_budget', 'project'].some((k) => said[k] !== undefined);
 
   const chat = clean1(out?.reply);
   const parts = [];                      // message pieces, joined into ONE WhatsApp message
-  const agent = lead.assignedTo ? (await User.findById(lead.assignedTo).select('name').lean())?.name : '';
-  const upcoming = wp.hasUpcomingVisit(lead);
 
-  const offer = async (prop, exact, another, nearby = false) => {
-    session.offeredProperty = prop._id; session.stage = 'offered';
-    parts.push(wp.offerText(prop, { exact, wants, another, nearby }));
-    events.push(`Offered: ${wp.describe(prop)}${nearby ? ` (near ${wants.location})` : ''}`);
-  };
-  const sendLink = async (prop) => {
-    parts.push(T.link(await wp.shareUrl(prop)));
-    session.shared.push({ propertyId: prop._id, label: wp.describe(prop), at: new Date() });
-    events.push(`Property link sent: ${wp.describe(prop)}`);
-  };
-  const askVisit = () => {
-    if (upcoming) { parts.push(T.alreadyBooked(`${lead.visitorDate}${lead.visitorTime ? ` ${lead.visitorTime}` : ''}`)); session.stage = 'closed'; }
-    else { parts.push(session.visitDate ? T.askTime(session.visitDate) : T.visitAsk); session.stage = 'visit_asked'; }
-  };
-  // fixed order: 1) property type  2) budget  3) location  4) any other empty CRM field
+  const company = process.env.BOT_COMPANY_NAME || 'Kin Property Management';
+  const locName = wants.location || wants.project || '';
+  const hasType = !!(wants.type || wants.bhk);
+  const complete = hasType && !!wants.max_budget && !!locName;
+  const fmtBudget = (n) => (n >= 1e7 ? `${+(n / 1e7).toFixed(2)} Cr` : n ? `${+(n / 1e5).toFixed(2)} Lakh` : '-');
+
+  // fixed order: 1) property type  2) budget  3) location. Nothing else is asked.
   const askNextField = () => {
     session.pendingKey = undefined; session.pendingRole = undefined;
-    const known = { type: !!(wants.type || wants.bhk), budget: !!wants.max_budget, location: !!wants.location };
+    const known = { type: hasType, budget: !!wants.max_budget, location: !!locName };
     for (const role of ['type', 'budget', 'location']) {
       if (known[role]) continue;
       const f = left.find((d) => roleOf(d) === role);                 // the CRM field this question fills, if there is one
@@ -328,119 +298,59 @@ async function think(job, cfg, contact) {
       if (role === 'budget') session.budgetAsked = true;
       return true;
     }
-    const next = left.find((d) => roleOf(d) === 'other');
-    if (next) { parts.push(goodAsk(next, out?.asks?.[next.key]) || T.askField(next)); session.pendingKey = next.key; return true; }
     return false;
   };
 
   let reply = null;
   let stall = false;
-  let guard = true;                      // false once a branch has produced the message
+  let notify = null;                     // push for the team, sent after the reply is really delivered
+  const needTeam = () => { if (!notify) notify = { title: `Customer needs a reply: ${lead.name}`, text: clean1(msgs.map((m) => m.text || '').join(' / '), 140) }; };
 
-  /* 0. the customer sent a link (reel / YouTube / listing): we cannot open it, ask for the details instead */
-  if (hasLink) { parts.push(T.linkCant); if (!progress) guard = false; }
-
-  /* 3a. a property was on offer and the customer reacts (or already gives a visit time) */
-  if (guard && session.stage === 'offered' && offered && (ans === 'yes' || dateISO || wantsVisit)) {
-    await sendLink(offered);
-    session.visitProperty = offered._id;
-    if (!dateISO) askVisit(); else session.stage = 'visit_asked';
-    if (!dateISO) guard = false;
+  // intent gate: a broker sending photos must not be put through the questions. Only a "yes, I want a property" starts them.
+  const ans = session.stage === 'intent' && session.intentAsked && (out?.answer === 'yes' || out?.answer === 'no') ? out.answer : null;
+  let declined = false;
+  if (session.stage === 'intent') {
+    if (ans === 'yes' || (session.introduced && stated)) { session.stage = 'qualify'; session.asks = 0; }
+    else if (ans === 'no') declined = true;
   }
 
-  /* 3a2. the customer asks for a site visit but nothing is on offer: ask the day / time */
-  if (guard && wantsVisit && !dateISO && !['offered', 'visit_asked', 'visit_booked'].includes(session.stage)) { askVisit(); guard = false; }
-
-  /* 3b. a visit day / time was given: after the property link was sent (3a sends it first), or when the customer asked for the visit */
-  const linkSent = !!session.visitProperty && (session.shared || []).some((x) => String(x.propertyId) === String(session.visitProperty));
-  if (guard && dateISO && (linkSent || session.visitRequested)) {
-    const v = wp.checkVisit(dateISO, timeIn);
-    if (v.error) { parts.push(T.visitErr[v.error]); session.visitDate = undefined; session.stage = 'visit_asked'; }
-    else if (!v.time) { session.visitDate = dateISO; session.stage = 'visit_asked'; parts.push(T.askTime(v.date)); }
-    else if (upcoming) { parts.push(T.alreadyBooked(`${lead.visitorDate}${lead.visitorTime ? ` ${lead.visitorTime}` : ''}`)); events.push(`Customer asked for ${v.date} ${v.time} but a visit is already fixed`); session.stage = 'visit_booked'; }
+  if (declined) {
+    parts.push(T.notLooking); session.stage = 'closed';
+    notify = { title: `AI chat ended: ${lead.name}`, text: 'Customer said they are not looking for a property (maybe a broker / agent). Closing message sent.' };
+  } else if (session.stage === 'intent') {
+    if (hasLink) { parts.push(T.linkCant); needTeam(); }                       // reel / listing link, maybe with a price question
+    else if (!session.intentAsked) { parts.push(T.askIntent); session.intentAsked = true; if (chat) needTeam(); }
+    else if (chat) needTeam();                                                  // a question: short answer only, the team picks it up
+    else if (session.asks >= MAX_ASKS) stall = true;                            // asked twice with no answer: stop nagging
+    else { parts.push(T.askIntent); session.asks += 1; }
+  } else if (session.stage === 'closed') {
+    // the questions are over; the bot still answers normal messages
+    if (hasLink) { parts.push(T.linkCant); needTeam(); }
+    else if (stated) {
+      parts.push(T.noted);
+      const kind = said.bhk || said.type;
+      events.push(`Customer update: ${[kind, said.max_budget ? fmtBudget(said.max_budget) : '', said.location || said.project].filter(Boolean).join(', ') || 'see chat'}`);
+    } else if (chat) needTeam();
+  } else if (complete) {
+    // all 3 answers are in: one closing message (no property link, no offer)
+    parts.push(T.final(locName, company));
+    session.stage = 'closed'; session.pendingKey = undefined; session.pendingRole = undefined; session.asks = 1;
+    notify = { title: `AI chat done: ${lead.name}`, text: `Type: ${wants.bhk || wants.type || '-'} · Budget: ${fmtBudget(wants.max_budget)} · Location: ${locName} · Closing message sent, follow up from the app` };
+  } else {
+    if (hasLink) { parts.push(T.linkCant); needTeam(); }
+    if (hasLink && !progress) session.asks = 1;                                 // link only: nothing to ask on top
     else {
-      const prop = session.visitProperty ? await wp.getProperty(session.visitProperty) : null;
-      const when = await wp.bookVisit(lead, v, prop ? wp.describe(prop) : '');
-      session.visit = { date: v.date, time: v.time, label: prop ? wp.describe(prop) : '' };
-      session.stage = 'visit_booked'; session.visitDate = undefined; session.visitRequested = false;
-      parts.push(T.booked(v, agent, prop ? `${prop.location}, ${wp.label(prop)}` : ''));
-      events.push(`Site visit booked: ${when}${prop ? ` · ${wp.describe(prop)}` : ''}`);
+      if (chat) needTeam();
+      const repeat = !progress;
+      if (repeat && session.asks >= MAX_ASKS) stall = true;                     // asked twice with no answer: stop nagging
+      else { askNextField(); session.asks = repeat ? session.asks + 1 : 1; }
     }
-    guard = false;
   }
-
-  /* 3c. declined the offered property: next match, or none left */
-  if (guard && session.stage === 'offered' && offered && ans === 'no') {
-    session.declined.push(offered._id);
-    const nextId = (session.candidates || []).shift();
-    let nextProp = nextId ? await wp.getProperty(nextId) : null;
-    if (!nextProp && (wants.location || wants.project)) {
-      const more = await wp.findProperties(wants, [...session.declined, ...(session.shared || []).map((x) => x.propertyId)]);
-      if (more.items.length) { nextProp = more.items[0]; session.candidates = more.items.slice(1).map((p) => p._id); }
-    }
-    if (nextProp) { await offer(nextProp, true, true); }
-    else { parts.push(T.noMore); session.stage = 'qualify'; session.offeredProperty = undefined; if (!askNextField()) { session.stage = 'closed'; } }
-    guard = false;
-  }
-
-  /* 3d. visit question declined */
-  if (guard && session.stage === 'visit_asked' && ans === 'no') { parts.push(T.visitDeclined); session.stage = 'closed'; session.visitRequested = false; guard = false; }
-
-  /* 3e. requirement complete (type + budget + location, or a project name): search the property list */
-  const hasType = !!(wants.type || wants.bhk);
-  const ready = !!wants.project || !!(wants.location && hasType && (wants.max_budget || session.budgetAsked));
-  const keyOf = (w) => JSON.stringify([w.project, w.location, w.type, w.bhk, w.intent, w.max_budget]).toLowerCase();
-  const searchKey = keyOf(wants);
-  const deriveLocation = async (loc) => {                  // "kumar ke project": the project is in Manjri -> Required Location = Manjri
-    wants.location = loc;
-    session.searchKey = keyOf(wants);
-    const d = left.find((x) => x.type === 'text' && roleOf(x) === 'location');
-    if (!d) return;
-    const { values, error } = await validateCustomFields(tenantId, { [d.key]: loc }, false);
-    if (error || !values.has(d.key)) return;
-    const value = values.get(d.key);
-    const path = `customFields.${d.key}`;
-    const r = await Lead.updateOne(
-      { _id: lead._id, tenantId, $or: [{ [path]: { $exists: false } }, { [path]: null }, { [path]: '' }] },
-      { $set: { [path]: value }, $push: { timeline: { type: 'whatsapp_ai', description: `AI filled ${d.label}: ${show(value)} (from the project)` } } });
-    if (r.modifiedCount) {
-      filled.push({ key: d.key, label: d.label, value, at: new Date() }); cf.set(d.key, value);
-      events.push(`${d.label}: ${show(value)}`); left.splice(left.indexOf(d), 1);
-    }
-  };
-  if (guard && ready && ['qualify', 'closed'].includes(session.stage) && session.searchKey !== searchKey) {
-    session.searchKey = searchKey;
-    const exclude = [...(session.declined || []), ...(session.shared || []).map((x) => x.propertyId)];
-    const found = await wp.findProperties(wants, exclude);
-    if (found.items.length) {
-      session.candidates = found.items.slice(1).map((p) => p._id);
-      if (wants.project && !wants.location && found.items[0].location) await deriveLocation(found.items[0].location);   // field first, then the offer
-      await offer(found.items[0], found.exact, false, found.nearby);
-    } else {
-      parts.push(T.noProperty(wants)); events.push(`No property found for ${wants.location || wants.project}`);
-      session.stage = 'qualify'; session.offeredProperty = undefined;
-      askNextField();
-    }
-    guard = false;
-  }
-
-  /* 3f. nothing new: ask again for what is pending (limited), or the next empty field */
-  if (guard) {
-    const repeat = !progress;
-    if (repeat && session.asks >= MAX_ASKS) { stall = true; }
-    else {
-      if (session.stage === 'offered' && offered) parts.push(T.offerAgain);
-      else if (session.stage === 'visit_asked') parts.push(session.visitDate ? T.askTime(session.visitDate) : T.visitAskAgain);
-      else if (!askNextField()) { parts.push(T.done); session.stage = 'closed'; }
-      session.asks = repeat ? session.asks + 1 : 1;
-    }
-  } else session.asks = 1;
-
 
   /* 4. one message: [intro | short chat answer | "sorry"] + the pieces */
-  if (!stall && parts.length) {
+  if (!stall && (parts.length || chat)) {
     const opener = (!session.introduced ? T.intro : '') + (chat ? `${chat} ` : session.introduced && !progress && !hasLink ? T.again : '');
-    reply = opener + parts.join('\n\n');
+    reply = (opener + parts.join('\n\n')).trim();
     session.introduced = true;
   }
 
@@ -454,7 +364,7 @@ async function think(job, cfg, contact) {
   session.status = ['visit_booked', 'closed'].includes(session.stage) ? 'completed' : stall ? 'stalled' : 'active';
   await session.save();
   await notifyTeam(tenantId, lead, events);
-  return { reply, filled: filled.length };
+  return { reply, filled: filled.length, notify: reply ? notify : null };
 }
 
 async function deliver(job, cfg, contact) {
@@ -478,10 +388,15 @@ async function runJob(job) {
     const r = await think(job, cfg, contact);
     if (!r.reply) return end('skipped', r.skip || 'nothing to send');
     // save the decision, so a retry of the SEND never calls Groq or fills fields twice
-    job.stage = 'send'; job.replyText = r.reply;
-    await AiJob.updateOne({ _id: job._id }, { stage: 'send', replyText: r.reply });
+    job.stage = 'send'; job.replyText = r.reply; job.notifyTitle = r.notify?.title || ''; job.notifyMsg = r.notify?.text || '';
+    await AiJob.updateOne({ _id: job._id }, { stage: 'send', replyText: r.reply, notifyTitle: job.notifyTitle, notifyMsg: job.notifyMsg });
   }
   await deliver(job, cfg, contact);
+  // the reply is out: tell the team (in-app + push) once, so they can follow up from the app
+  if (job.notifyTitle) {
+    const lead = await Lead.findOne({ _id: contact.leadId, tenantId });
+    if (lead) await notifyTeam(tenantId, lead, [job.notifyMsg || 'See the chat'], job.notifyTitle);
+  }
   await end('done');
 
   // the customer may have written again while we were busy

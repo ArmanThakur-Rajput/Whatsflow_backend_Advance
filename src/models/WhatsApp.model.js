@@ -33,7 +33,10 @@ const sess = new Schema({
   tenantId: tenant, phone: String, leadId: { type: Schema.Types.ObjectId, ref: 'Lead' },
   status: { type: String, enum: ['active', 'completed', 'stalled'], default: 'active' },
   // agent state: qualify -> offered (property proposed) -> visit_asked (link sent) -> visit_booked | closed
-  stage: { type: String, enum: ['qualify', 'offered', 'visit_asked', 'visit_booked', 'closed'], default: 'qualify' },
+  // intent (are you looking for a property?) -> qualify (type, budget, location) -> closed (closing message sent; the bot still answers normal messages)
+  // offered / visit_asked / visit_booked belong to the old property-offer flow and are treated as closed
+  stage: { type: String, enum: ['intent', 'qualify', 'offered', 'visit_asked', 'visit_booked', 'closed'], default: 'intent' },
+  intentAsked: { type: Boolean, default: false },              // "are you looking for a property?" was asked
   introduced: { type: Boolean, default: false },
   wants: Schema.Types.Mixed,                                   // { location, type, bhk, intent, max_budget } as the customer told us
   offeredProperty: Schema.Types.ObjectId,
@@ -67,7 +70,7 @@ const job = new Schema({
   stage: { type: String, enum: ['extract', 'send'], default: 'extract' },
   runAt: { type: Date, default: Date.now }, lockedAt: Date,
   attempts: { type: Number, default: 0 }, lastError: String, note: String,
-  replyText: String, nextKey: String, closing: Boolean,   // saved between the "think" step and the "send" step
+  replyText: String, nextKey: String, closing: Boolean, notifyTitle: String, notifyMsg: String,   // saved between the "think" step and the "send" step
 }, { timestamps: true });
 job.index({ status: 1, runAt: 1 });
 job.index({ tenantId: 1, phone: 1, status: 1 });
