@@ -96,22 +96,27 @@ const TYPE_ROWS = [
   { id: 'type_commercial', title: 'Commercial', w: { type: 'shop' } },
   { id: 'type_plot', title: 'Plot', w: { type: 'plot' } },
 ];
+// same 9 options as the product spec (flats). max = upper end of the range in rupees (used for CRM number fields);
+// "Above 2 Cr" has no upper end, so its number is the lower end; "Not Decided Yet" has no number at all.
 const BUDGET_ROWS = [
-  { id: 'bud_2500000', title: '25 Lakh tak', value: 2500000 },
-  { id: 'bud_5000000', title: '50 Lakh tak', value: 5000000 },
-  { id: 'bud_7500000', title: '75 Lakh tak', value: 7500000 },
-  { id: 'bud_10000000', title: '1 Cr tak', value: 10000000 },
-  { id: 'bud_15000000', title: '1.5 Cr tak', value: 15000000 },
-  { id: 'bud_20000000', title: '2 Cr tak', value: 20000000 },
-  { id: 'bud_30000000', title: '3 Cr tak', value: 30000000 },
-  { id: 'bud_50000000', title: '5 Cr tak', value: 50000000 },
-  { id: 'bud_100000000', title: '5 Cr se zyada', value: 100000000 },
-  { id: 'bud_custom', title: 'Apna budget likhein', custom: true },
+  { id: 'bud_lt20', title: 'Below ₹20 Lakh', value: 2000000 },
+  { id: 'bud_20_40', title: '₹20–40 Lakh', value: 4000000 },
+  { id: 'bud_40_60', title: '₹40–60 Lakh', value: 6000000 },
+  { id: 'bud_60_80', title: '₹60–80 Lakh', value: 8000000 },
+  { id: 'bud_80_100', title: '₹80 Lakh–1 Cr', value: 10000000 },
+  { id: 'bud_100_150', title: '₹1–1.5 Cr', value: 15000000 },
+  { id: 'bud_150_200', title: '₹1.5–2 Cr', value: 20000000 },
+  { id: 'bud_gt200', title: 'Above ₹2 Cr', value: 20000000 },
+  { id: 'bud_undecided', title: 'Not Decided Yet', undecided: true },
 ];
 const sq = (x) => String(x).toLowerCase().replace(/\s+/g, '');
 const UI = {
-  type: { body: 'Aap kis type ki property dekh rahe hain? Neeche se select kijiye.', button: 'Property type chunein', section: 'Property type', rows: TYPE_ROWS },
-  budget: { body: 'Aapka budget kitna hai? Neeche se range chuniye, ya apna specific budget likhne ke liye last option chuniye.', button: 'Budget chunein', section: 'Budget', rows: BUDGET_ROWS },
+  // WhatsApp limits: button <= 20 chars (the old "Property type chunein" was 21, Meta rejected it and the bot fell back to plain text),
+  // section title <= 24, row title <= 24, body <= 1024
+  type: { body: 'Aap kis type ki property dekh rahe hain? Neeche se select kijiye.', button: 'Type chunein', section: 'Property type', rows: TYPE_ROWS },
+  budget: { body: 'Aapka budget kitna hai? Neeche se range select kijiye.', button: 'Budget chunein', section: 'Budget', rows: BUDGET_ROWS },
+  // Meta's built-in "Send location" button (interactive type location_request_message): the customer can also just type the area
+  location: { body: 'Aapko kis area ya location me property chahiye? Neeche "Send location" dabakar map se chuniye, ya area ka naam type kar dijiye.' },
 };
 const fmtMoney = (n) => (n >= 1e7 ? `${+(n / 1e7).toFixed(2)} Cr` : `${+(n / 1e5).toFixed(2)} Lakh`);
 const URL_RX = /(?:https?:\/\/|www\.)\S+|\b(?:youtu\.be|youtube\.com|instagram\.com|facebook\.com|fb\.watch|99acres\.com|magicbricks\.com|housing\.com)\S*/i;
@@ -119,6 +124,24 @@ const URL_ALL = new RegExp(URL_RX.source, 'gi');
 // which of the three questions (type -> budget -> location) a CRM field answers
 const LOC_LABEL = /locat|area|jagah|locality|city/i;
 const roleOf = (d) => (/budget|price|bajet/i.test(d.label) ? 'budget' : LOC_LABEL.test(d.label) ? 'location' : /type|propert|config|bhk/i.test(d.label) ? 'type' : 'other');
+// a location pin from the customer -> text for the CRM field. A searched place has name/address; a plain pin only has
+// coordinates, so we reverse-geocode it (OpenStreetMap, 4s limit) and fall back to the plain coordinates.
+async function locationText(l) {
+  if (!l) return '';
+  const given = [l.name, l.address].filter(Boolean).join(', ');
+  if (given) return given.slice(0, 100);
+  if (typeof l.latitude === 'number' && typeof l.longitude === 'number') {
+    try {
+      const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&lat=${l.latitude}&lon=${l.longitude}`,
+        { headers: { 'User-Agent': 'kin-crm-whatsapp-bot', 'Accept-Language': 'en' }, signal: AbortSignal.timeout(4000) });
+      const a = (await r.json()).address || {};
+      const area = [a.neighbourhood || a.suburb || a.village || a.hamlet, a.city || a.town || a.county || a.state_district].filter(Boolean).join(', ');
+      if (area) return area.slice(0, 100);
+    } catch { /* fall through */ }
+    return `Pin ${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}`;
+  }
+  return '';
+}
 const clean1 = (v, n = 200) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, n) : '');
 
 /* ───────── Groq prompt ───────── */
@@ -218,7 +241,7 @@ async function think(job, cfg, contact) {
   // no chat yet and nothing to collect: this lead is handled by the team, stay out
   // the bot only starts a chat when the lead still has something to collect (an empty field, and type / budget / location not all known yet)
   const core = wantsFromFields(defs, cf);
-  const coreDone = !!(core.type || core.bhk) && !!core.max_budget && !!core.location;
+  const coreDone = !!(core.type || core.bhk) && !!core.max_budget && !!core.location;   // (a CRM budget field filled with a range label has no number, so the bot may still ask once)
   if (!session && (!missing.length || coreDone)) return { skip: defs.length ? 'all fields filled' : 'no custom fields' };
   if (session && ['offered', 'visit_asked', 'visit_booked'].includes(session.stage)) session.stage = 'closed';   // chats from the old property-offer flow
 
@@ -237,9 +260,11 @@ async function think(job, cfg, contact) {
 
   // "unread" = newer than the last message we processed (by _id, which never ties, unlike timestamps)
   const unread = session.lastProcessedMsg ? { _id: { $gt: session.lastProcessedMsg } } : { createdAt: { $gt: new Date(Date.now() - DAY) } };
-  const msgs = await Message.find({ tenantId, phone, direction: 'in', type: 'text', ...unread })
-    .sort({ _id: 1 }).limit(6).select('text pick').lean();
+  const msgs = await Message.find({ tenantId, phone, direction: 'in', type: { $in: ['text', 'location'] }, ...unread })
+    .sort({ _id: 1 }).limit(6).select('text pick type location').lean();
   if (!msgs.length) return { skip: 'no new messages' };
+  for (const m of msgs) if (m.type === 'location') m.text = await locationText(m.location);   // a shared pin reads like "Baner, Pune"
+  const sentPin = msgs.some((m) => m.type === 'location' && m.text);
 
   // the last few messages before these, so "haan" / "kal 11 baje" make sense
   const firstUnread = msgs[0]._id;
@@ -261,33 +286,35 @@ async function think(job, cfg, contact) {
     texts: msgs.map((m) => String(m.text || '').replace(URL_ALL, '[link]').slice(0, 1000)) }), { maxTokens: 450 });   // may throw → retried by the worker
 
   // taps on our dropdowns are exact: they beat whatever the model read from the row's title
-  let pickType = null, pickBudget = null, pickCustom = false;
+  let pickType = null, pickRow = null;
   for (const m of msgs) {
     const id = m.pick?.id;
     if (!id) continue;
     const tr = TYPE_ROWS.find((r) => r.id === id);
     const br = BUDGET_ROWS.find((r) => r.id === id);
     if (tr) pickType = tr;
-    if (br) { if (br.custom) pickCustom = true; else { pickBudget = br.value; pickCustom = false; } }
+    if (br) pickRow = br;
   }
+  const pickBudget = pickRow?.value || null;            // rupees; null for "Not Decided Yet"
+  const pinLoc = [...msgs].reverse().find((m) => m.type === 'location' && m.text)?.text || '';   // location the customer shared
   out = out && typeof out === 'object' ? out : {};
   if (pickType || pickBudget) {
     out.wants = { ...(out.wants && typeof out.wants === 'object' ? out.wants : {}) };
     if (pickType) { out.wants.type = pickType.w.type; out.wants.bhk = pickType.w.bhk || null; }
     if (pickBudget) out.wants.max_budget = pickBudget;
   }
-  if (pickCustom) session.budgetCustom = true;
-  if (pickBudget) session.budgetCustom = false;
 
   /* 1. custom fields: validate with the app's own rules, write ONLY if still empty */
   const filled = [];
   for (const d of missing) {
     let raw = out?.values?.[d.key];
     if (pickType && d.type === 'select' && roleOf(d) === 'type') { const o = (d.options || []).find((x) => sq(x) === sq(pickType.title)); if (o) raw = o; }
-    if (pickBudget && roleOf(d) === 'budget') {
-      if (d.type === 'number') raw = pickBudget / (/cr/i.test(d.label) ? 1e7 : /lakh|lac/i.test(d.label) ? 1e5 : 1);
-      else if (d.type === 'text') raw = fmtMoney(pickBudget);
+    if (pickRow && roleOf(d) === 'budget') {              // the tapped range is exact: text/select get its label, number gets its upper end
+      if (d.type === 'number') raw = pickBudget ? pickBudget / (/cr/i.test(d.label) ? 1e7 : /lakh|lac/i.test(d.label) ? 1e5 : 1) : null;
+      else if (d.type === 'text') raw = pickRow.title;
+      else if (d.type === 'select') { const o = (d.options || []).find((x) => sq(x) === sq(pickRow.title)); raw = o || (pickBudget ? raw : null); }
     }
+    if (pinLoc && d.type === 'text' && roleOf(d) === 'location' && isEmpty(raw)) raw = pinLoc;
     if (d.type === 'select' && roleOf(d) === 'type') {      // "1bhk" must be saved as the "1 BHK" option, not as generic "Flat"
       const bhk = cleanWants(out?.wants).bhk;
       const opt = bhk && (d.options || []).find((o) => sq(o) === sq(bhk));
@@ -315,7 +342,9 @@ async function think(job, cfg, contact) {
   /* 2. what they want (merged with earlier), did anything change */
   const prevWants = session.wants || {};
   const said = cleanWants(out?.wants);                                    // what the customer said in THESE messages
+  if (pinLoc && !said.location) said.location = pinLoc.slice(0, 60);
   const incoming = { ...wantsFromFields(defs, cf), ...said };             // what they said beats what a CRM field says
+  if (pickRow) incoming.budget_label = pickRow.title;                     // "Not Decided Yet" counts as an answer, so we do not ask again
   if (said.bhk && !said.type) incoming.type = 'flat';                      // "1bhk" -> flat-type search (the CRM field keeps "1 BHK")
   const staleBhk = !!said.type && said.type !== 'flat' && !said.bhk;       // "shop chahiye" after "1bhk": forget the BHK
   if (staleBhk) delete incoming.bhk;
@@ -329,30 +358,29 @@ async function think(job, cfg, contact) {
     && await wp.isProject(incoming.location)) { wants.project = incoming.location; changed = true; }
   const progress = filled.length > 0 || changed;
   // the customer really told us something now (not just values that were already in the CRM)
-  const stated = filled.length > 0 || ['type', 'bhk', 'location', 'max_budget', 'project'].some((k) => said[k] !== undefined);
+  const stated = filled.length > 0 || ['type', 'bhk', 'location', 'max_budget', 'project'].some((k) => said[k] !== undefined) || !!pickRow;
 
-  const chat = (pickType || pickBudget || pickCustom) ? '' : clean1(out?.reply);   // a dropdown tap needs no small-talk answer
+  const chat = (pickType || pickRow || pinLoc) ? '' : clean1(out?.reply);   // a dropdown tap needs no small-talk answer
   const parts = [];                      // message pieces, joined into ONE WhatsApp message
 
   const company = process.env.BOT_COMPANY_NAME || 'Kin Property Management';
   const locName = wants.location || wants.project || '';
   const hasType = !!(wants.type || wants.bhk);
-  const complete = hasType && !!wants.max_budget && !!locName;
+  const hasBudget = !!wants.max_budget || !!wants.budget_label;
+  const complete = hasType && hasBudget && !!locName;
   const fmtBudget = (n) => (n >= 1e7 ? `${+(n / 1e7).toFixed(2)} Cr` : n ? `${+(n / 1e5).toFixed(2)} Lakh` : '-');
 
   // fixed order: 1) property type  2) budget  3) location. Nothing else is asked.
   let ui = null;                       // dropdown to send instead of a plain text question
   const askNextField = () => {
     session.pendingKey = undefined; session.pendingRole = undefined;
-    const known = { type: hasType, budget: !!wants.max_budget, location: !!locName };
+    const known = { type: hasType, budget: hasBudget, location: !!locName };
     for (const role of ['type', 'budget', 'location']) {
       if (known[role]) continue;
       const f = left.find((d) => roleOf(d) === role);                 // the CRM field this question fills, if there is one
       if (role === 'type') { parts.push(UI.type.body); ui = 'type'; }
-      else if (role === 'budget') {
-        if (session.budgetCustom) parts.push('Theek hai, apna budget likh dijiye, jaise 85 lakh ya 1.2 crore.');
-        else { parts.push(UI.budget.body); ui = 'budget'; }
-      } else parts.push(T.askLocation);
+      else if (role === 'budget') { parts.push(UI.budget.body); ui = 'budget'; }
+      else { parts.push(UI.location.body); ui = 'location'; }
       if (f) session.pendingKey = f.key; else session.pendingRole = role;
       if (role === 'budget') session.budgetAsked = true;
       return true;
@@ -394,7 +422,7 @@ async function think(job, cfg, contact) {
     // all 3 answers are in: one closing message (no property link, no offer)
     parts.push(T.final(locName, company));
     session.stage = 'closed'; session.pendingKey = undefined; session.pendingRole = undefined; session.asks = 1;
-    notify = { title: `AI chat done: ${lead.name}`, text: `Type: ${wants.bhk || wants.type || '-'} · Budget: ${fmtBudget(wants.max_budget)} · Location: ${locName} · Closing message sent, follow up from the app` };
+    notify = { title: `AI chat done: ${lead.name}`, text: `Type: ${wants.bhk || wants.type || '-'} · Budget: ${wants.budget_label || fmtBudget(wants.max_budget)} · Location: ${locName} · Closing message sent, follow up from the app` };
   } else {
     if (hasLink) { parts.push(T.linkCant); needTeam(); }
     if (hasLink && !progress) session.asks = 1;                                 // link only: nothing to ask on top
@@ -430,17 +458,19 @@ async function deliver(job, cfg, contact) {
   let msg;
   const ui = UI[job.replyUi];
   if (ui && sendRaw) {
-    // body = intro + question; the dropdown is the answer box
+    // body = intro + question; the dropdown / location button is the answer box
     const body = String(job.replyText).slice(0, 1024);
-    const payload = { type: 'interactive', interactive: { type: 'list', body: { text: body },
-      action: { button: ui.button, sections: [{ title: ui.section, rows: ui.rows.map((r) => ({ id: r.id, title: r.title })) }] } } };
+    const payload = job.replyUi === 'location'
+      ? { type: 'interactive', interactive: { type: 'location_request_message', body: { text: body }, action: { name: 'send_location' } } }
+      : { type: 'interactive', interactive: { type: 'list', body: { text: body },
+        action: { button: ui.button.slice(0, 20), sections: [{ title: ui.section.slice(0, 24), rows: ui.rows.map((r) => ({ id: r.id, title: r.title.slice(0, 24) })) }] } } };
     try {
       msg = await sendRaw(cfg, job.phone, contact.waId, payload, { type: 'text', text: body, ai: true });
     } catch (err) {
       if (!err.meta) throw err;                       // network problem: let the worker retry
-      console.error('[WA-AI] dropdown rejected, sending text:', err.message);
-      const names = ui.rows.map((r) => r.title).join(', ');
-      msg = await sendText(cfg, job.phone, contact.waId, `${body}\n${names}`, { ai: true });
+      console.error('[WA-AI] interactive rejected, sending text:', err.message);
+      const names = ui.rows ? `\n${ui.rows.map((r) => r.title).join(', ')}` : '';
+      msg = await sendText(cfg, job.phone, contact.waId, `${body}${names}`, { ai: true });
     }
   } else msg = await sendText(cfg, job.phone, contact.waId, job.replyText, { ai: true });
   await AiSession.updateOne({ tenantId: job.tenantId, phone: job.phone }, { lastAskedAt: new Date(), lastActivityAt: new Date() });

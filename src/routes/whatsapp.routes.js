@@ -186,8 +186,8 @@ async function inbound(cfg, m, name) {
     { lastPushAt: new Date() });
   if (claimed) await notify(tenantId, lead, text);
 
-  // chatbot: only plain text, and never for STOP / START
-  if (doc.type === 'text' && !('optedOut' in set) && text.trim())
+  // chatbot: plain text and shared locations (answer to our "Send location" button), never for STOP / START
+  if ((doc.type === 'text' || doc.type === 'location') && !('optedOut' in set) && text.trim())
     await bot.enqueue(cfg, phone).catch((err) => console.error('[WA-AI] enqueue', err.message));
 }
 
