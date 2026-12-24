@@ -115,8 +115,6 @@ const UI = {
   // section title <= 24, row title <= 24, body <= 1024
   type: { body: 'Aap kis type ki property dekh rahe hain? Neeche se select kijiye.', button: 'Type chunein', section: 'Property type', rows: TYPE_ROWS },
   budget: { body: 'Aapka budget kitna hai? Neeche se range select kijiye.', button: 'Budget chunein', section: 'Budget', rows: BUDGET_ROWS },
-  // Meta's built-in "Send location" button (interactive type location_request_message): the customer can also just type the area
-  location: { body: 'Aapko kis area ya location me property chahiye? Neeche "Send location" dabakar map se chuniye, ya area ka naam type kar dijiye.' },
 };
 const fmtMoney = (n) => (n >= 1e7 ? `${+(n / 1e7).toFixed(2)} Cr` : `${+(n / 1e5).toFixed(2)} Lakh`);
 const URL_RX = /(?:https?:\/\/|www\.)\S+|\b(?:youtu\.be|youtube\.com|instagram\.com|facebook\.com|fb\.watch|99acres\.com|magicbricks\.com|housing\.com)\S*/i;
@@ -124,24 +122,6 @@ const URL_ALL = new RegExp(URL_RX.source, 'gi');
 // which of the three questions (type -> budget -> location) a CRM field answers
 const LOC_LABEL = /locat|area|jagah|locality|city/i;
 const roleOf = (d) => (/budget|price|bajet/i.test(d.label) ? 'budget' : LOC_LABEL.test(d.label) ? 'location' : /type|propert|config|bhk/i.test(d.label) ? 'type' : 'other');
-// a location pin from the customer -> text for the CRM field. A searched place has name/address; a plain pin only has
-// coordinates, so we reverse-geocode it (OpenStreetMap, 4s limit) and fall back to the plain coordinates.
-async function locationText(l) {
-  if (!l) return '';
-  const given = [l.name, l.address].filter(Boolean).join(', ');
-  if (given) return given.slice(0, 100);
-  if (typeof l.latitude === 'number' && typeof l.longitude === 'number') {
-    try {
-      const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&lat=${l.latitude}&lon=${l.longitude}`,
-        { headers: { 'User-Agent': 'kin-crm-whatsapp-bot', 'Accept-Language': 'en' }, signal: AbortSignal.timeout(4000) });
-      const a = (await r.json()).address || {};
-      const area = [a.neighbourhood || a.suburb || a.village || a.hamlet, a.city || a.town || a.county || a.state_district].filter(Boolean).join(', ');
-      if (area) return area.slice(0, 100);
-    } catch { /* fall through */ }
-    return `Pin ${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}`;
-  }
-  return '';
-}
 const clean1 = (v, n = 200) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, n) : '');
 
 /* ───────── Groq prompt ───────── */
@@ -260,11 +240,9 @@ async function think(job, cfg, contact) {
 
   // "unread" = newer than the last message we processed (by _id, which never ties, unlike timestamps)
   const unread = session.lastProcessedMsg ? { _id: { $gt: session.lastProcessedMsg } } : { createdAt: { $gt: new Date(Date.now() - DAY) } };
-  const msgs = await Message.find({ tenantId, phone, direction: 'in', type: { $in: ['text', 'location'] }, ...unread })
-    .sort({ _id: 1 }).limit(6).select('text pick type location').lean();
+  const msgs = await Message.find({ tenantId, phone, direction: 'in', type: 'text', ...unread })
+    .sort({ _id: 1 }).limit(6).select('text pick').lean();
   if (!msgs.length) return { skip: 'no new messages' };
-  for (const m of msgs) if (m.type === 'location') m.text = await locationText(m.location);   // a shared pin reads like "Baner, Pune"
-  const sentPin = msgs.some((m) => m.type === 'location' && m.text);
 
   // the last few messages before these, so "haan" / "kal 11 baje" make sense
   const firstUnread = msgs[0]._id;
@@ -296,7 +274,6 @@ async function think(job, cfg, contact) {
     if (br) pickRow = br;
   }
   const pickBudget = pickRow?.value || null;            // rupees; null for "Not Decided Yet"
-  const pinLoc = [...msgs].reverse().find((m) => m.type === 'location' && m.text)?.text || '';   // location the customer shared
   out = out && typeof out === 'object' ? out : {};
   if (pickType || pickBudget) {
     out.wants = { ...(out.wants && typeof out.wants === 'object' ? out.wants : {}) };
@@ -314,7 +291,6 @@ async function think(job, cfg, contact) {
       else if (d.type === 'text') raw = pickRow.title;
       else if (d.type === 'select') { const o = (d.options || []).find((x) => sq(x) === sq(pickRow.title)); raw = o || (pickBudget ? raw : null); }
     }
-    if (pinLoc && d.type === 'text' && roleOf(d) === 'location' && isEmpty(raw)) raw = pinLoc;
     if (d.type === 'select' && roleOf(d) === 'type') {      // "1bhk" must be saved as the "1 BHK" option, not as generic "Flat"
       const bhk = cleanWants(out?.wants).bhk;
       const opt = bhk && (d.options || []).find((o) => sq(o) === sq(bhk));
@@ -342,7 +318,6 @@ async function think(job, cfg, contact) {
   /* 2. what they want (merged with earlier), did anything change */
   const prevWants = session.wants || {};
   const said = cleanWants(out?.wants);                                    // what the customer said in THESE messages
-  if (pinLoc && !said.location) said.location = pinLoc.slice(0, 60);
   const incoming = { ...wantsFromFields(defs, cf), ...said };             // what they said beats what a CRM field says
   if (pickRow) incoming.budget_label = pickRow.title;                     // "Not Decided Yet" counts as an answer, so we do not ask again
   if (said.bhk && !said.type) incoming.type = 'flat';                      // "1bhk" -> flat-type search (the CRM field keeps "1 BHK")
@@ -360,7 +335,7 @@ async function think(job, cfg, contact) {
   // the customer really told us something now (not just values that were already in the CRM)
   const stated = filled.length > 0 || ['type', 'bhk', 'location', 'max_budget', 'project'].some((k) => said[k] !== undefined) || !!pickRow;
 
-  const chat = (pickType || pickRow || pinLoc) ? '' : clean1(out?.reply);   // a dropdown tap needs no small-talk answer
+  const chat = (pickType || pickRow) ? '' : clean1(out?.reply);   // a dropdown tap needs no small-talk answer
   const parts = [];                      // message pieces, joined into ONE WhatsApp message
 
   const company = process.env.BOT_COMPANY_NAME || 'Kin Property Management';
@@ -380,7 +355,7 @@ async function think(job, cfg, contact) {
       const f = left.find((d) => roleOf(d) === role);                 // the CRM field this question fills, if there is one
       if (role === 'type') { parts.push(UI.type.body); ui = 'type'; }
       else if (role === 'budget') { parts.push(UI.budget.body); ui = 'budget'; }
-      else { parts.push(UI.location.body); ui = 'location'; }
+      else parts.push(T.askLocation);
       if (f) session.pendingKey = f.key; else session.pendingRole = role;
       if (role === 'budget') session.budgetAsked = true;
       return true;
@@ -397,7 +372,7 @@ async function think(job, cfg, contact) {
   const ans = session.stage === 'intent' && session.intentAsked && (out?.answer === 'yes' || out?.answer === 'no') ? out.answer : null;
   let declined = false;
   if (session.stage === 'intent') {
-    if (ans === 'yes' || (session.introduced && stated)) { session.stage = 'qualify'; session.asks = 0; }
+    if (ans === 'yes' || (stated && !hasLink)) { session.stage = 'qualify'; session.asks = 0; }
     else if (ans === 'no') declined = true;
   }
 
@@ -407,7 +382,10 @@ async function think(job, cfg, contact) {
   } else if (session.stage === 'intent') {
     if (hasLink) { parts.push(T.linkCant); needTeam(); }                       // reel / listing link, maybe with a price question
     else if (!session.intentAsked) { parts.push(T.askIntent); session.intentAsked = true; if (chat) needTeam(); }
-    else if (chat) needTeam();                                                  // a question: short answer only, the team picks it up
+    else if (chat) {                                                            // something else: short answer, tell the team, then ask again
+      needTeam();
+      if (session.asks >= MAX_ASKS) stall = true; else { parts.push(T.askIntent); session.asks += 1; }
+    }
     else if (session.asks >= MAX_ASKS) stall = true;                            // asked twice with no answer: stop nagging
     else { parts.push(T.askIntent); session.asks += 1; }
   } else if (session.stage === 'closed') {
@@ -458,18 +436,16 @@ async function deliver(job, cfg, contact) {
   let msg;
   const ui = UI[job.replyUi];
   if (ui && sendRaw) {
-    // body = intro + question; the dropdown / location button is the answer box
+    // body = intro + question; the dropdown is the answer box
     const body = String(job.replyText).slice(0, 1024);
-    const payload = job.replyUi === 'location'
-      ? { type: 'interactive', interactive: { type: 'location_request_message', body: { text: body }, action: { name: 'send_location' } } }
-      : { type: 'interactive', interactive: { type: 'list', body: { text: body },
-        action: { button: ui.button.slice(0, 20), sections: [{ title: ui.section.slice(0, 24), rows: ui.rows.map((r) => ({ id: r.id, title: r.title.slice(0, 24) })) }] } } };
+    const payload = { type: 'interactive', interactive: { type: 'list', body: { text: body },
+      action: { button: ui.button.slice(0, 20), sections: [{ title: ui.section.slice(0, 24), rows: ui.rows.map((r) => ({ id: r.id, title: r.title.slice(0, 24) })) }] } } };
     try {
       msg = await sendRaw(cfg, job.phone, contact.waId, payload, { type: 'text', text: body, ai: true });
     } catch (err) {
       if (!err.meta) throw err;                       // network problem: let the worker retry
       console.error('[WA-AI] interactive rejected, sending text:', err.message);
-      const names = ui.rows ? `\n${ui.rows.map((r) => r.title).join(', ')}` : '';
+      const names = `\n${ui.rows.map((r) => r.title).join(', ')}`;
       msg = await sendText(cfg, job.phone, contact.waId, `${body}${names}`, { ai: true });
     }
   } else msg = await sendText(cfg, job.phone, contact.waId, job.replyText, { ai: true });
