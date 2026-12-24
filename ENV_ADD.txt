@@ -8,3 +8,7 @@ BACKEND_URL=https://api.yourdomain.com
 # BOT_COMPANY_NAME=Kin Property Management
 # VISIT_HOURS_FROM=9
 # VISIT_HOURS_TO=20
+# Hours the bot stays silent after a team member replies to a customer (default 5)
+# HUMAN_QUIET_HOURS=5
+# City used to find near-by areas (default Pune)
+# BOT_CITY=Pune

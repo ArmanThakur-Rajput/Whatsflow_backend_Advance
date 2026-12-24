@@ -96,7 +96,7 @@ async function findProperties(wants, exclude = []) {
   if (!wants?.location && !wants?.project) return { items: [], exact: true, nearby: false };
   const base = { status: { $nin: ['sold', 'rented'] }, listingType: wants.intent === 'rent' ? 'Rent' : { $ne: 'Rent' } };
   if (exclude.length) base._id = { $nin: exclude };
-  const inBudget = (items) => (wants.max_budget ? items.filter((p) => { const x = priceOf(p); return x == null || x <= wants.max_budget * 1.15; }) : items);
+  const inBudget = (items) => (wants.max_budget ? items.filter((p) => { const x = priceOf(p); return x == null || x <= wants.max_budget; }) : items);
 
   // a project / society name the customer mentioned (e.g. from a video they saw)
   if (wants.project) {
@@ -195,7 +195,7 @@ function offerText(p, { exact = true, wants = {}, another = false, nearby = fals
     const bn = /(\d+(?:\.\d+)?)\s*(bhk|rk)/i.exec(wants.bhk || '');
     const bhkOk = !bn || new RegExp(`\\b${esc(bn[1])}\\s*${bn[2]}`, 'i').test(p.flatConfig || '');
     const x = priceOf(p);
-    const over = wants.max_budget && x != null && x > wants.max_budget * 1.15;
+    const over = wants.max_budget && x != null && x > wants.max_budget;
     const fmt = (v) => (v >= 1e7 ? `${+(v / 1e7).toFixed(2)} crore` : `${+(v / 1e5).toFixed(1)} lakh`);
     if (bhkOk && over) return `${where} me ${fmt(wants.max_budget)} ke budget me abhi kuch nahi hai, lekin ek ${label(p)} hai${facts}. Aap dekhna chahenge?`;
     return `${where} me ${asked} to abhi nahi hai, lekin ek ${label(p)} hai${facts}. Aap dekhna chahenge?`;

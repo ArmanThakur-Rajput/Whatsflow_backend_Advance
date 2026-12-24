@@ -47,6 +47,7 @@ const sess = new Schema({
   pendingKey: String,                 // custom-field key we asked for last
   pendingRole: String,                // type | budget | location: what we asked last when no CRM field is behind the question
   budgetAsked: { type: Boolean, default: false },   // budget question was asked once (a customer who ignores it still gets offers)
+  visitRequested: { type: Boolean, default: false },   // the customer asked for a site visit (booking does not wait for a link)
   searchKey: String,                  // requirement snapshot of the last property search, so the same search is not repeated
   asks: { type: Number, default: 0 }, // times in a row we asked for pendingKey without an answer
   lastAskedAt: Date,
