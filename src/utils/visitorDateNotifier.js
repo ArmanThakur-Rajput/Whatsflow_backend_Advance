@@ -42,6 +42,11 @@ const { visitAtUTC, PROMPT_DELAY_MIN } = require('./visitStatus');
 // Completed / cancelled visits never trigger anything (also matches old leads with no visitStatus).
 const ACTIVE_VISIT = { visitStatus: { $nin: ['completed', 'cancelled'] } };
 
+// TEMPORARILY OFF: the "Did the visit happen?" / "awaiting update" prompts (outcome prompts).
+// Set to true to turn them back on. Note: when re-enabled, any visit from the last 7 days
+// that is still not Completed/Cancelled will get its prompt(s) at that time.
+const OUTCOME_PROMPTS_ENABLED = false;
+
 const IST_MS = 5.5 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
 const PRE_VISIT_MIN = 60;          // reminder this many minutes before the visit
@@ -278,6 +283,7 @@ function promptCopy(n, lead) {
 }
 
 async function sendVisitOutcomePrompts() {
+  if (!OUTCOME_PROMPTS_ENABLED) return; // temporarily disabled
   if (isQuietHours()) return; // held until 8 AM IST; the 10-min cron picks them up then
 
   const dates = [];
@@ -404,12 +410,14 @@ function startVisitorDateNotifier() {
     try { await sendPreVisitReminders(); } catch (e) { console.error('[VisitorNotifier] Pre-visit cron error:', e.message); }
   }, { timezone: 'UTC' });
 
-  // 3. Outcome prompts + escalation — every 10 minutes
-  cron.schedule('*/10 * * * *', async () => {
-    try { await sendVisitOutcomePrompts(); } catch (e) { console.error('[VisitorNotifier] Outcome cron error:', e.message); }
-  }, { timezone: 'UTC' });
+  // 3. Outcome prompts + escalation — every 10 minutes (temporarily disabled, see OUTCOME_PROMPTS_ENABLED)
+  if (OUTCOME_PROMPTS_ENABLED) {
+    cron.schedule('*/10 * * * *', async () => {
+      try { await sendVisitOutcomePrompts(); } catch (e) { console.error('[VisitorNotifier] Outcome cron error:', e.message); }
+    }, { timezone: 'UTC' });
+  }
 
-  console.log('[VisitorNotifier] Eve (8 PM IST), Pre-visit (1h before) & Outcome prompts (10 min) crons registered');
+  console.log(`[VisitorNotifier] Eve (8 PM IST) & Pre-visit (1h before) crons registered. Outcome prompts: ${OUTCOME_PROMPTS_ENABLED ? 'ON' : 'OFF (temporarily disabled)'}`);
 }
 
 module.exports = {
